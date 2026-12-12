@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiny humanoid playground</title>
+<meta name="claude:search" content="A live physics simulation of a tiny 3D-printed humanoid robot that you can poke, pick up, roll a ball at, and talk to. It has reflexes, wants like boredom and loneliness, finds lost keys, keeps guard and explores on its own; with a Gemini key it thinks and chats with an AI brain. Robot simulator, virtual pet, interactive robot sandbox.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Nunito:wght@400;600;700&display=swap">
+<script type="importmap">{"imports": {"three": "./vendor/three.module.min.js"}}</script>
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#e8e3d9,#131519);--panel:light-dark(#ffffff,#1d2025);--ink:light-dark(#1b1d22,#ecebe7);
+  --soft:light-dark(#5d6169,#a4a8b0);--line:light-dark(#d9d3c7,#30343b);--blue:#2563d6;--blue-ink:light-dark(#1d4fb0,#8db4ff);
+  --red:#e0432f;--chip:light-dark(#eef2fb,#232a38)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Nunito,system-ui,sans-serif;overflow-x:clip}
+h1,h2,button,.chip{font-family:Fredoka,Nunito,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;flex-wrap:wrap}
+h1{font-size:clamp(22px,4vw,30px);line-height:1.05;margin:0;font-weight:600}
+#doing{margin-left:auto;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-weight:700;font-size:14px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:12px;padding:0 12px 16px;max-width:1400px;margin:0 auto}
+@media(max-width:860px){main{grid-template-columns:minmax(0,1fr)}}
+#stage{position:relative;border-radius:18px;overflow:hidden;background:#cfe0f2;height:min(72vh,680px);min-height:340px;touch-action:none}
+@media(max-width:860px){#stage{height:56vh}}
+#stage canvas{display:block;width:100%;height:100%}
+.bubble{position:absolute;left:12px;max-width:min(70%,420px);padding:8px 14px;border-radius:16px;font-weight:700;pointer-events:none;transition:opacity .3s}
+#say{top:12px;background:#fff;color:#1b1d22;box-shadow:0 2px 10px #0002}
+#think{top:62px;background:#ffffffb0;color:#2a2d33;font-style:italic;font-weight:600;border:2px dashed #9aa3b5}
+#eyeLabel{position:absolute;right:14px;bottom:calc(min(30%,170px) + 18px);background:#000a;color:#fff;font-size:13px;padding:2px 8px;border-radius:8px;pointer-events:none}
+#hint{position:absolute;left:12px;bottom:10px;background:#000a;color:#fff;font-size:13px;padding:4px 10px;border-radius:10px;pointer-events:none;max-width:60%}
+#help{position:absolute;inset:auto 0 70px 0;margin:auto;width:max-content;display:none;font-size:18px;padding:12px 22px;background:var(--red);color:#fff}
+#loading{position:absolute;inset:0;display:grid;place-items:center;background:#cfe0f2;color:#1b1d22;font-weight:700;text-align:center;padding:20px}
+aside{display:grid;gap:12px;align-content:start}
+section.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px 14px}
+h2{font-size:18px;margin:0 0 8px;font-weight:600}
+.feel{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3em;align-items:center;gap:8px;font-size:14px;margin:4px 0}
+.bar{height:12px;border-radius:6px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:0;border-radius:6px;background:var(--blue);transition:width .25s}
+.feel.warn .bar i{background:var(--red)}
+.feel b{font-weight:700;text-align:right;font-variant-numeric:tabular-nums}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+button{font-size:15px;font-weight:500;min-height:44px;padding:8px 14px;border-radius:12px;border:1px solid var(--line);background:var(--chip);color:var(--blue-ink);cursor:pointer}
+button:hover{border-color:var(--blue)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button.main{background:var(--blue);color:#fff;border-color:var(--blue)}
+form{display:flex;gap:8px;margin-bottom:10px}
+input{flex:1;font:16px Nunito,sans-serif;min-height:44px;padding:8px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+#log{list-style:none;margin:0;padding:0;font-size:14px;max-height:220px;overflow:auto}
+#log li{padding:3px 0;border-bottom:1px solid var(--line)}
+#log .think{font-style:italic;color:var(--soft)}
+#log .heard{color:var(--blue-ink)}
+.note{font-size:13px;color:var(--soft);margin:8px 0 0}
+.note a{color:var(--blue-ink)}
+#mind{position:absolute;right:12px;top:12px;padding:5px 12px;border-radius:999px;font:600 13px Fredoka,sans-serif;color:#fff;background:#6e50aa;opacity:0;transition:opacity .3s;pointer-events:none}
+#mind.fast{background:#d9771e}
+#aiStatus{margin:0 0 8px;font-weight:700}
+#aiStatus.on{color:light-dark(#1d7a3a,#7fdc9c)}
+#aiStatus.bad{color:var(--red)}
+label.opt{display:flex;align-items:center;gap:8px;font-size:15px;min-height:36px}
+label.opt input{flex:none;width:20px;height:20px;min-height:0}
+select{font:15px Nunito,sans-serif;min-height:40px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:4px 8px}
+#aiOn[hidden],#aiOff[hidden],#mic[hidden]{display:none}
+#mic.listening{background:var(--red);color:#fff;border-color:var(--red)}
+@media(prefers-reduced-motion:reduce){.bar i,.bubble{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Tiny humanoid playground</h1>
+  <span id="doing">Waking up...</span>
+</header>
+<main>
+  <div id="stage">
+    <div id="loading">Loading the physics engine...<br><span id="progress"></span></div>
+    <div class="bubble" id="say" style="opacity:0"></div>
+    <div class="bubble" id="think" style="opacity:0"></div>
+    <span id="eyeLabel">What it sees</span>
+    <span id="mind"></span>
+    <span id="hint">Tap the robot to poke it. Tap the ball, cup or block to flick it. Drag to look around.</span>
+    <button id="help" type="button">Stand it back up</button>
+  </div>
+  <aside>
+    <section class="card">
+      <h2>How it feels</h2>
+      <div id="feelings"></div>
+      <p class="note">When it's bored it explores. When it's lonely it looks for you. When the battery runs low it gets sleepy.</p>
+    </section>
+    <section class="card">
+      <h2>Talk to it</h2>
+      <form id="talk"><input id="words" autocomplete="off" placeholder="Try: find my keys" aria-label="Say something to the robot"><button type="button" id="mic" hidden>Talk</button><button class="main" type="submit">Say</button></form>
+      <div class="row" id="phrases"></div>
+      <label class="opt"><input type="checkbox" id="voice"> Say its words out loud</label>
+      <p class="note" id="talkNote">Without the thinking brain it only knows simple words.</p>
+    </section>
+    <section class="card">
+      <h2>Thinking brain</h2>
+      <p id="aiStatus">Off: it only knows simple words.</p>
+      <div id="aiOff">
+        <form id="keyForm"><input id="key" type="password" autocomplete="off" placeholder="Paste your Gemini API key" aria-label="Gemini API key"><button class="main" type="submit">Turn on</button></form>
+        <p class="note">Your key is saved only in this browser on this device. A free one comes from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>.</p>
+      </div>
+      <div id="aiOn" hidden>
+        <label class="opt"><input type="checkbox" id="continuous" checked> Always thinking (quiet thoughts in between)</label>
+        <label class="opt">Pace <select id="pace"><option value="save">Make the free allowance last all day</option><option value="lively">Lively (uses it up faster)</option></select></label>
+        <p class="note" id="usage"></p>
+        <div class="row"><button type="button" id="forget">Turn off and forget key</button></div>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Do something to it</h2>
+      <div class="row">
+        <button type="button" id="lift">Pick it up</button>
+        <button type="button" id="roll">Roll the ball at it</button>
+        <button type="button" id="batt">New batteries</button>
+        <button type="button" id="stand">Stand it up</button>
+        <button type="button" id="reset">Start over</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>What it said and thought</h2>
+      <ul id="log"></ul>
+    </section>
+  </aside>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

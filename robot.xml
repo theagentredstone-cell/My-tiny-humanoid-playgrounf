@@ -1,0 +1,175 @@
+<!--
+  Tiny humanoid: ~21 cm tall, 10 micro servos (MG90S class), webcam head.
+  Frame: x = forward, y = left, z = up. Units: meters, kilograms, radians.
+
+  Servo map (matches the Arduino pin order in firmware later):
+    0 hip_l      yaw   (leg twists left/right)        Otto-style shuffle legs
+    1 hip_r      yaw
+    2 ankle_l    roll  (foot tilts side to side)
+    3 ankle_r    roll
+    4 sh_pitch_l pitch (+ = arm swings forward/up)
+    5 sh_roll_l  roll  (+ = arm lifts out to the side)
+    6 sh_pitch_r pitch
+    7 sh_roll_r  roll
+    8 neck_pan   yaw   (look left/right)
+    9 neck_tilt  pitch (+ = look up)
+
+  Servo model: MG90S at 6 V is about 0.21 N*m stall torque and about 0.1 s per 60 degrees
+  unloaded. Position actuators clip at that torque, and joint damping caps the speed
+  near the real no-load speed.
+-->
+<mujoco model="tiny_humanoid">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.001" integrator="implicitfast"/>
+
+  <visual>
+    <global offwidth="1280" offheight="720" elevation="-20" azimuth="140"/>
+    <quality shadowsize="4096"/>
+    <map shadowclip="0.6" znear="0.002"/>  <!-- looks only: clean shadows, eye camera sees things up close -->
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.5 0.5 0.5" specular="0.1 0.1 0.1"/>
+  </visual>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.75 0.85 0.95" rgb2="0.98 0.98 1.0" width="512" height="512"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.82 0.78 0.70" rgb2="0.76 0.72 0.64" width="512" height="512"/>
+    <material name="table" texture="grid" texrepeat="20 20" reflectance="0.05"/>
+    <material name="pla" rgba="0.93 0.93 0.90 1"/>
+    <material name="accent" rgba="0.15 0.45 0.85 1"/>
+    <material name="servo" rgba="0.12 0.12 0.14 1"/>
+    <material name="cam" rgba="0.08 0.08 0.08 1"/>
+    <material name="lens" rgba="0.2 0.3 0.5 1" specular="1" shininess="1"/>
+  </asset>
+
+  <default>
+    <joint damping="0.025" armature="0.0001" frictionloss="0.003"/>
+    <geom friction="0.8 0.02 0.001" solref="0.004 1" material="pla"/>
+    <position kp="3" forcerange="-0.21 0.21"/>
+    <default class="visual">
+      <geom contype="0" conaffinity="0" mass="0"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.3 -0.3 2.5" dir="-0.1 0.1 -1" diffuse="0.7 0.7 0.7" castshadow="true" cutoff="35"/>
+    <geom name="floor" type="plane" size="3 3 0.05" material="table"/>
+
+    <!-- Things to look at, point at and push around -->
+    <body name="ball" pos="0.55 0.12 0.025">
+      <freejoint/>
+      <geom name="ball" type="sphere" size="0.025" mass="0.01" rgba="0.9 0.2 0.15 1"/>
+    </body>
+    <body name="cup" pos="0.35 -0.25 0.03">
+      <freejoint/>
+      <geom name="cup" type="cylinder" size="0.025 0.03" mass="0.015" rgba="0.95 0.8 0.15 1"/>
+    </body>
+    <body name="block" pos="-0.25 0.3 0.02">
+      <freejoint/>
+      <geom name="block" type="box" size="0.02 0.02 0.02" mass="0.02" rgba="0.2 0.7 0.35 1"/>
+    </body>
+    <body name="keys" pos="-0.3 -0.32 0.008">
+      <freejoint/>
+      <geom name="keys" type="box" size="0.014 0.009 0.007" mass="0.02" rgba="0.15 0.35 0.85 1"/>
+      <geom type="cylinder" size="0.011 0.0015" pos="0.024 0 -0.005" mass="0.004" rgba="0.75 0.75 0.78 1"/>
+      <geom type="box" size="0.02 0.005 0.0015" pos="0.05 0.004 -0.005" mass="0.004" rgba="0.8 0.78 0.6 1"/>
+    </body>
+
+    <body name="torso" pos="0 0 0.12">
+      <freejoint name="root"/>
+      <!-- Shell + Arduino + 4xAA pack + 5 servos inside (2 hip, 2 shoulder pitch, neck pan) -->
+      <geom name="torso" type="box" size="0.03 0.0475 0.045" mass="0.26"/>
+      <geom class="visual" type="box" size="0.031 0.03 0.012" pos="0 0 0.012" material="accent"/>
+      <site name="imu" pos="0 0 0" size="0.005"/>
+
+      <!-- LEFT LEG -->
+      <body name="leg_l" pos="0 0.024 -0.045">
+        <joint name="hip_l" axis="0 0 1" range="-0.8 0.8"/>
+        <geom name="leg_l" type="box" size="0.016 0.013 0.028" pos="0 0 -0.029" mass="0.026"/>
+        <geom class="visual" type="box" size="0.0115 0.006 0.0145" pos="0 0.0075 -0.035" material="servo"/>
+        <body name="foot_l" pos="0 0 -0.061">
+          <joint name="ankle_l" axis="1 0 0" range="-0.8 0.8"/>
+          <geom name="foot_l" type="box" size="0.033 0.02 0.004" pos="0.004 0 -0.01" mass="0.008"/>
+          <site name="sole_l" type="box" size="0.034 0.021 0.003" pos="0.004 0 -0.013" rgba="0 0 0 0"/>
+        </body>
+      </body>
+
+      <!-- RIGHT LEG -->
+      <body name="leg_r" pos="0 -0.024 -0.045">
+        <joint name="hip_r" axis="0 0 1" range="-0.8 0.8"/>
+        <geom name="leg_r" type="box" size="0.016 0.013 0.028" pos="0 0 -0.029" mass="0.026"/>
+        <geom class="visual" type="box" size="0.0115 0.006 0.0145" pos="0 -0.0075 -0.035" material="servo"/>
+        <body name="foot_r" pos="0 0 -0.061">
+          <joint name="ankle_r" axis="1 0 0" range="-0.8 0.8"/>
+          <geom name="foot_r" type="box" size="0.033 0.02 0.004" pos="0.004 0 -0.01" mass="0.008"/>
+          <site name="sole_r" type="box" size="0.034 0.021 0.003" pos="0.004 0 -0.013" rgba="0 0 0 0"/>
+        </body>
+      </body>
+
+      <!-- LEFT ARM: shoulder pitch servo in torso, roll servo in the shoulder block -->
+      <body name="shoulder_l" pos="0 0.0555 0.03">
+        <joint name="sh_pitch_l" axis="0 -1 0" range="-3.0 3.0"/>
+        <geom type="box" size="0.012 0.008 0.012" mass="0.018" material="accent"/>
+        <body name="arm_l" pos="0 0.008 0">
+          <joint name="sh_roll_l" axis="1 0 0" range="-0.3 2.8"/>
+          <geom type="capsule" fromto="0 0.007 -0.004 0 0.007 -0.058" size="0.008" mass="0.007"/>
+        </body>
+      </body>
+
+      <!-- RIGHT ARM -->
+      <body name="shoulder_r" pos="0 -0.0555 0.03">
+        <joint name="sh_pitch_r" axis="0 -1 0" range="-3.0 3.0"/>
+        <geom type="box" size="0.012 0.008 0.012" mass="0.018" material="accent"/>
+        <body name="arm_r" pos="0 -0.008 0">
+          <joint name="sh_roll_r" axis="-1 0 0" range="-0.3 2.8"/>
+          <geom type="capsule" fromto="0 -0.007 -0.004 0 -0.007 -0.058" size="0.008" mass="0.007"/>
+        </body>
+      </body>
+
+      <!-- NECK + WEBCAM HEAD -->
+      <body name="neck" pos="0 0 0.045">
+        <joint name="neck_pan" axis="0 0 1" range="-1.4 1.4"/>
+        <geom type="cylinder" size="0.012 0.006" pos="0 0 0.006" mass="0.018" material="servo"/>
+        <body name="head" pos="0 0 0.014">
+          <joint name="neck_tilt" axis="0 -1 0" range="-0.6 0.6"/>
+          <geom name="head" type="box" size="0.016 0.036 0.016" pos="0 0 0.017" mass="0.065" material="cam"/>
+          <geom class="visual" type="cylinder" size="0.008 0.002" pos="0.016 0 0.017" euler="0 1.5708 0" material="lens"/>
+          <geom class="visual" type="sphere" size="0.0025" pos="0.016 0.022 0.017" rgba="0.2 0.9 0.3 1"/>
+          <camera name="eye" pos="0.019 0 0.017" xyaxes="0 -1 0 0 0 1" fovy="60"/>
+        </body>
+      </body>
+    </body>
+
+  </worldbody>
+
+  <contact>
+    <exclude body1="torso" body2="leg_l"/>
+    <exclude body1="torso" body2="leg_r"/>
+    <exclude body1="torso" body2="shoulder_l"/>
+    <exclude body1="torso" body2="shoulder_r"/>
+    <exclude body1="torso" body2="arm_l"/>
+    <exclude body1="torso" body2="arm_r"/>
+    <exclude body1="torso" body2="neck"/>
+    <exclude body1="neck" body2="head"/>
+  </contact>
+
+  <actuator>
+    <position name="hip_l" joint="hip_l" ctrlrange="-0.8 0.8"/>
+    <position name="hip_r" joint="hip_r" ctrlrange="-0.8 0.8"/>
+    <position name="ankle_l" joint="ankle_l" ctrlrange="-0.8 0.8"/>
+    <position name="ankle_r" joint="ankle_r" ctrlrange="-0.8 0.8"/>
+    <position name="sh_pitch_l" joint="sh_pitch_l" ctrlrange="-3.0 3.0"/>
+    <position name="sh_roll_l" joint="sh_roll_l" ctrlrange="-0.3 2.8"/>
+    <position name="sh_pitch_r" joint="sh_pitch_r" ctrlrange="-3.0 3.0"/>
+    <position name="sh_roll_r" joint="sh_roll_r" ctrlrange="-0.3 2.8"/>
+    <position name="neck_pan" joint="neck_pan" ctrlrange="-1.4 1.4"/>
+    <position name="neck_tilt" joint="neck_tilt" ctrlrange="-0.6 0.6"/>
+  </actuator>
+
+  <sensor>
+    <!-- foot switches: about $1 of tactile buttons under each sole -->
+    <touch name="foot_l" site="sole_l"/>
+    <touch name="foot_r" site="sole_r"/>
+    <framequat name="imu_quat" objtype="site" objname="imu"/>
+    <gyro name="imu_gyro" site="imu"/>
+    <accelerometer name="imu_acc" site="imu"/>
+  </sensor>
+</mujoco>
