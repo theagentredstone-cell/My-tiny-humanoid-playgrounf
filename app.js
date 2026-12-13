@@ -474,10 +474,10 @@ function speakNew(room) {
 }
 
 const PHRASES = {
-  simple: ['hello', 'find my keys', 'go to the ball', 'point at the block', 'keep guard', 'stop guarding',
-    'turn left', 'walk forward', 'dance', 'good robot', 'take a nap', 'stop'],
-  ai: ["How's it going?", 'Can you find my keys?', 'Set a timer for 1 minute', 'What do you see?',
-    'Keep guard for me', 'You can stop guarding', 'Tell me a joke', 'Go check out the green block'],
+  simple: ['hello', 'find my keys', 'follow me', 'kick the ball', "let's play hide and seek", 'go to the ball',
+    'point at the block', 'keep guard', 'stop guarding', 'come here', 'dance', 'good robot', 'take a nap', 'stop'],
+  ai: ["How's it going?", 'Can you find my keys?', 'Follow me!', "Let's play hide and seek with the ball", 'Kick the ball',
+    'Set a timer for 1 minute', 'What do you see?', 'Keep guard for me', 'You can stop guarding', 'Tell me a joke'],
   clawSimple: ['bring me the ball', 'pick up the block', 'drop it'],
   clawAi: ['Bring me the red ball', 'Can you fetch the green block?'],
 };

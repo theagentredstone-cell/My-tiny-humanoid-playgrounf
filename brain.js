@@ -142,6 +142,7 @@ export class Brain {
 
   // ---- the heartbeat: called 50 times a second -----------------------------------------------
   tick(s) {
+    if (this.blind) s.seen = [];          // hands over its eyes (hide and seek): no peeking
     this.s = s; this.t = s.t;
     const jolt = this.prevAcc ? Math.hypot(...s.accel.map((v, i) => v - this.prevAcc[i])) : 0;
     this.prevAcc = s.accel.slice();
@@ -349,6 +350,11 @@ export class Brain {
     else if (has('dance', 'wiggle')) job = this.dance();
     else if (has('sleep', 'rest', 'nap')) job = this.sleep();
     else if (has('wake')) { job = this.settle(); this.say('*yawn* Okay, I am up!'); }
+    else if (/hide and seek|hide-and-seek/.test(lower)) job = this.hideAndSeek(thing ?? 'ball');
+    else if (/follow me|come with me|follow/.test(lower)) job = this.follow(60);
+    else if (has('kick', 'boot')) job = this.kick(thing ?? 'ball');
+    else if (/come here|come to me|over here/.test(lower)) job = this.visit('you');
+    else if (/back off|go away|give me space|back up/.test(lower)) job = this.walkFor(3, -1);
     else if (thing && this.hasClaw && has('bring', 'fetch')) job = this.bring(thing);
     else if (thing && this.hasClaw && has('grab', 'pick', 'take', 'carry')) job = this.grab(thing);
     else if (this.hasClaw && (has('drop', 'release') || /let (it )?go|put it down/.test(text.toLowerCase()))) job = this.drop();
@@ -448,6 +454,9 @@ export class Brain {
       point_at: () => this.pointAt(thing),
       find: () => this.find(thing),
       grab: () => this.grab(thing),
+      follow: () => this.follow(clamp(Number(step.seconds) || 60, 5, 300)),
+      kick: () => this.kick(thing || 'ball'),
+      hide_and_seek: () => this.hideAndSeek(thing || 'ball'),
       drop: () => this.drop(),
       turn: () => this.turnBy(dir.startsWith('l') ? Math.PI / 2 : dir.startsWith('r') ? -Math.PI / 2 : Math.PI),
       walk: () => this.walkFor(secs, dir.startsWith('b') ? -1 : 1),
@@ -607,7 +616,8 @@ export class Brain {
     }
     // last seen close by? it may be right at its feet
     const m = this.memory[name];
-    if ((!m || (m.dist < 0.3 && this.t - m.seen < 120)) && (yield* this.checkFeet(name))) return true;
+    const small = name !== 'you' && (m?.kind ?? 'thing') === 'thing';     // people and robots aren't at its feet
+    if (small && (!m || (m.dist < 0.3 && this.t - m.seen < 120)) && (yield* this.checkFeet(name))) return true;
     this.headBusy = true;
     const dir = m && m.bearing < 0 ? -1 : 1;
     this.pose.neck_pan = 0; this.pose.neck_tilt = -0.35;   // spin looking a little down, so it sees the floor too
@@ -743,6 +753,74 @@ export class Brain {
     }
     this.line(`I couldn't grab the ${name}.`);
     return false;
+  }
+
+  // Follow you around: keep about 40 cm away, turn to face you, wait when close.
+  *follow(seconds = 60) {
+    this.doing = 'Following you';
+    const L = this.loco, start = this.t;
+    let lost = 0;
+    this.headBusy = true;
+    while (this.t - start < seconds) {
+      const you = this.s.seen.find((x) => x.name === 'you');
+      if (you) {
+        lost = 0;
+        this.pose.neck_pan = clamp(you.bearing * 0.5, -1.0, 1.0); this.pose.neck_tilt = clamp(you.elevation, -0.3, 0.55);
+        if (you.dist > 0.5 || Math.abs(you.bearing) > 0.9) Object.assign(L, { active: true, direction: 1 });
+        else if (you.dist < 0.38 && Math.abs(you.bearing) < 0.5) L.active = false;
+        if (L.active && (this.gait.betweenSteps || L.ramp === 0)) {
+          if (L.spin === 0 && Math.abs(you.bearing) > STEER.spinEnter) L.spin = Math.sign(you.bearing);
+          else if (L.spin !== 0 && Math.abs(you.bearing) < STEER.spinExit) L.spin = 0;
+          L.turn = clamp(STEER.gain * you.bearing, -STEER.maxTurn, STEER.maxTurn);
+        }
+      } else if ((lost += DT) > 2.5) {
+        yield* this.stopLegs();
+        this.line(pick(['Where did you go?', 'Wait for me!']));
+        if (!(yield* this.search('you'))) break;
+        lost = 0; this.headBusy = true;
+      }
+      yield;
+    }
+    yield* this.stopLegs();
+    this.headBusy = false;
+    return true;
+  }
+
+  // Kick a ball (or nudge a thing): walk up, line up, and keep walking right through it.
+  *kick(name = 'ball') {
+    this.doing = `Kicking the ${name}`;
+    if (!this.s.seen.some((x) => x.name === name) && !(yield* this.lookAround(name)) && !(yield* this.search(name))) return false;
+    if (!(yield* this.goTo(name, 0.2))) return false;
+    this.headBusy = true;
+    yield* this.glide(0.3, { neck_pan: 0, neck_tilt: -0.5 });
+    const o = this.s.seen.find((x) => x.name === name);
+    if (o && Math.abs(o.bearing) > 0.2) yield* this.turnBy(o.bearing);
+    this.line(pick(['Here goes!', 'Kick!', 'Watch this!']));
+    yield* this.walkFor(7, 1);
+    this.headBusy = false;
+    return true;
+  }
+
+  // Hide and seek: face away and count to ten while you hide the thing, then go looking for it.
+  *hideAndSeek(name = 'ball') {
+    this.doing = 'Playing hide and seek';
+    this.say(`Okay! Hide the ${name}, and I'll count to ten.`);
+    yield* this.turnBy(Math.PI);
+    this.headBusy = true;
+    yield* this.glide(0.6, { neck_pan: 0, neck_tilt: -0.55, sh_pitch_l: 2.4, sh_pitch_r: 2.4, sh_roll_l: 0.35, sh_roll_r: 0.35 });   // hands over its eyes
+    this.blind = true; this.s.seen = [];
+    for (let i = 1; i <= 10; i++) { this.say(`${i}...`); yield* this.hold(1.0); }
+    this.blind = false;
+    delete this.memory[name];          // no peeking: forget where it was
+    yield* this.glide(0.6, { ...REST });
+    this.headBusy = false;
+    this.say('Ready or not, here I come!');
+    yield* this.turnBy(Math.PI);
+    const found = yield* this.find(name);
+    if (found === false) { this.say(`You win! Where did you hide the ${name}?`); return false; }
+    this.say(pick([`Found the ${name}!`, 'Found it! My turn to hide next?']));
+    yield* this.happy();
+    return true;
   }
 
   // Fetch something and bring it to you.
