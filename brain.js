@@ -27,6 +27,11 @@ const SPIN_LEFT = { hip_l: 0.6, hip_r: -0.6, ankle: 1.0, period: 1.0 };
 const SPIN_RIGHT = { hip_l: -0.6, hip_r: 0.6, ankle: 0.7, period: 0.8 };
 // steering (keep in sync with sim/tune_robust.py)
 const STEER = { maxTurn: 0.06, gain: 0.3, spinEnter: 0.8, spinExit: 0.3, fade: 1.0 };
+// claw: where to stop and look, how well lined up, where the jaws hold things, how fast it creeps
+// (squeezing shut on nothing reads -0.40; a thin key blade still reads about -0.33)
+const CLAW = { stopAt: 0.17, aim: 0.18, reach: 0.095, empty: -0.36, shut: -0.385, gentle: 0.4, carry: 0.6, open: {},
+  // measured: metres moved forward for seconds of walking (it speeds up over the first second)
+  creep: [[0, 0], [0.015, 1], [0.031, 2], [0.047, 3], [0.063, 4], [0.079, 5], [0.095, 6], [0.128, 8]] };
 
 const clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x));
 const lerp = (a, b, s) => a + (b - a) * s;
@@ -93,7 +98,11 @@ export class Brain {
     this.mindBusy = false;              // true while the thinking brain is deciding or has a plan
     this.onWant = null;                 // (want) => true if the thinking brain will handle it
     this.guard = false;                 // guard mode: stay put and watch the room
+    this.clawTarget = 0;                // claw add-on: 0 = jaws parallel, 1 = wide open, -0.4 = squeeze
+    this.holding = null;                // what the claw is holding
   }
+
+  get hasClaw() { return this.s?.claw !== undefined; }
 
   note(kind, text, extra = {}) {
     this.events.push({ t: this.t, kind, text, ...extra });
@@ -148,7 +157,13 @@ export class Brain {
     let legs = 0, rest = 0;
     for (const k of SERVOS) (k.startsWith('hip') || k.startsWith('ankle') ? (legs += Math.abs(T[k] - P[k])) : (rest += Math.abs(T[k] - P[k])));
     if (legs > 0.002 || this.loco.active) this.lastLegs = this.t;
-    if (rest > 0.01) this.lastArms = this.t;
+    if (rest > 0.01 || Math.abs((T.claw ?? 0) - (P.claw ?? 0)) > 0.01) this.lastArms = this.t;
+    // what it holds comes along with it (it's just below the camera, in the claw)
+    if (this.holding && this.memory[this.holding]) Object.assign(this.memory[this.holding], { seen: this.t, dist: CLAW.reach, bearing: 0 });
+    // the claw snapped shut while holding something: it slipped out
+    if (this.holding && this.hasClaw && s.claw < CLAW.shut && this.clawTarget < 0) {
+      this.note('felt', `I dropped the ${this.holding}`); this.say(`Oops, I dropped the ${this.holding}.`); this.holding = null;
+    }
     this.prevTargets = { ...T };
     return this.targets;
   }
@@ -326,6 +341,9 @@ export class Brain {
     else if (has('dance', 'wiggle')) job = this.dance();
     else if (has('sleep', 'rest', 'nap')) job = this.sleep();
     else if (has('wake')) { job = this.settle(); this.say('*yawn* Okay, I am up!'); }
+    else if (thing && this.hasClaw && has('bring', 'fetch')) job = this.bring(thing);
+    else if (thing && this.hasClaw && has('grab', 'pick', 'take', 'carry')) job = this.grab(thing);
+    else if (this.hasClaw && (has('drop', 'release') || /let (it )?go|put it down/.test(text.toLowerCase()))) job = this.drop();
     else if (thing && has('point')) job = this.pointAt(thing);
     else if (thing && has('find', 'where', 'lost', 'see')) job = this.find(thing);
     else if (thing) job = this.visit(thing);
@@ -398,13 +416,17 @@ export class Brain {
     if (this.feel.energy < 0.05 && step.action !== 'nap') return 'my battery is empty';
     const thing = step.thing, dir = String(step.direction ?? '').toLowerCase();
     const secs = clamp(Number(step.seconds) || 3, 0.5, 8);
-    const needThing = ['go_to', 'look_at', 'point_at', 'find'];
+    const needThing = ['go_to', 'look_at', 'point_at', 'find', 'grab'];
+    if ((step.action === 'grab' || step.action === 'drop') && !this.hasClaw) return "I don't have a claw fitted";
+    if (step.action === 'drop' && !this.holding) return "I'm not holding anything";
     if (needThing.includes(step.action) && !thing) return `${step.action} needs a thing`;
     const jobs = {
       go_to: () => this.visit(thing),
       look_at: () => this.lookAt(thing),
       point_at: () => this.pointAt(thing),
       find: () => this.find(thing),
+      grab: () => this.grab(thing),
+      drop: () => this.drop(),
       turn: () => this.turnBy(dir.startsWith('l') ? Math.PI / 2 : dir.startsWith('r') ? -Math.PI / 2 : Math.PI),
       walk: () => this.walkFor(secs, dir.startsWith('b') ? -1 : 1),
       look_around: () => this.lookAround(),
@@ -438,6 +460,8 @@ export class Brain {
       const b = 0.04 * Math.sin(this.t * 2 * Math.PI * 0.22);
       T.sh_pitch_l += b; T.sh_pitch_r += b;
     }
+    // claw (if fitted): a hobby servo moves about 5 rad/s
+    if (this.hasClaw) T.claw = (T.claw ?? 0) + clamp(this.clawTarget - (T.claw ?? 0), -5 * DT, 5 * DT);
     // head: task pose, or whatever has its attention
     let pan = P.neck_pan, tilt = P.neck_tilt;
     if (!this.headBusy && this.attention && this.state === 'ok') {
@@ -464,7 +488,8 @@ export class Brain {
       return;
     }
     const rate = DT / STEER.fade;
-    const want = L.active && L.spin === this.gait.mode ? L.speed : 0;
+    // carrying something: smaller steps, so the body twists less and it doesn't get swung loose
+    const want = L.active && L.spin === this.gait.mode ? L.speed * (L.gentle ?? 1) * (this.holding ? CLAW.carry : 1) : 0;
     L.ramp = L.ramp < want ? Math.min(want, L.ramp + rate) : Math.max(want, L.ramp - rate);
     if (L.ramp > 0 || L.active) {
       this.gait.d.turn = L.turn;
@@ -624,6 +649,93 @@ export class Brain {
       if (!found) return false;
     }
     return yield* this.pointAt(name);
+  }
+
+  // Pick something up with the claw: walk up, line up, open wide, creep the last bit, squeeze.
+  // The last few centimetres are done blind: things that close are below the camera's view.
+  *grab(name) {
+    if (!this.hasClaw) { this.line("I don't have a claw."); return false; }
+    if (this.holding === name) return true;
+    if (this.holding) yield* this.drop();
+    this.doing = `Picking up the ${name}`;
+    const seen = () => this.s.seen.find((x) => x.name === name);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.clawTarget = 0;
+      if (!seen()) {
+        yield* this.lookAround();
+        this.headBusy = true;
+        if (!seen() && !(yield* this.search(name))) { this.headBusy = false; return false; }
+      }
+      if (!(yield* this.goTo(name, CLAW.stopAt))) return false;
+      this.doing = `Picking up the ${name}`;
+      // look down at it and line up
+      this.headBusy = true;
+      yield* this.glide(0.4, { neck_pan: 0, neck_tilt: -0.55 });
+      let o = seen();
+      if (o && Math.abs(o.bearing) > CLAW.aim) {
+        yield* this.turnBy(o.bearing);
+        yield* this.hold(0.3);
+        o = seen() ?? o;
+      }
+      if (!o) { this.headBusy = false; continue; }
+      // open (wide for big things, less for small flat ones) and creep up so it sits between the jaws
+      this.clawTarget = CLAW.open[name] ?? 1.0;
+      yield* this.hold(0.4);
+      yield* this.creep(o.dist - CLAW.reach);
+      this.clawTarget = -0.4;
+      yield* this.hold(0.8);
+      this.headBusy = false;
+      if (this.s.claw > CLAW.empty) {
+        this.holding = name;
+        this.line(pick([`Got the ${name}!`, `I've got it!`]));
+        return true;
+      }
+      // missed: open, back up, and try again
+      this.clawTarget = 1.0;
+      yield* this.walkFor(1.2, -1);
+      this.clawTarget = 0;
+    }
+    this.line(`I couldn't grab the ${name}.`);
+    return false;
+  }
+
+  // Fetch something and bring it to you.
+  *bring(name) {
+    if (!(yield* this.grab(name))) return false;
+    if (!(yield* this.visit('you'))) return false;
+    return yield* this.drop();
+  }
+
+  // Walk straight ahead about this far (metres), by time: it's too close to see.
+  *creep(metres) {
+    if (metres <= 0.005) return;
+    this.doing = 'Inching closer';
+    const c = CLAW.creep;
+    let secs = c[c.length - 1][1] + (metres - c[c.length - 1][0]) / 0.016;
+    for (let i = 1; i < c.length; i++) {
+      if (metres <= c[i][0]) { secs = c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (metres - c[i - 1][0]) / (c[i][0] - c[i - 1][0]); break; }
+    }
+    // small, slow steps: each step twists the body, and a big twist swats light things away
+    Object.assign(this.loco, { active: true, spin: 0, direction: 1, turn: 0, gentle: CLAW.gentle });
+    yield* this.hold(secs);
+    yield* this.stopLegs();
+    this.loco.gentle = 1;
+  }
+
+  *drop() {
+    if (!this.hasClaw) return false;
+    this.doing = 'Letting go';
+    yield* this.stopLegs();
+    this.clawTarget = 1.0;
+    yield* this.hold(0.5);
+    const had = this.holding;
+    this.holding = null;
+    yield* this.walkFor(1.2, -1);
+    if (had && this.memory[had]) Object.assign(this.memory[had], { seen: this.t, dist: CLAW.reach + 0.04, bearing: 0 });
+    if (had) this.note('did', `I put the ${had} down right in front of me`);
+    this.clawTarget = 0;
+    if (had) this.line(pick([`There's the ${had}.`, 'There you go!']));
+    return true;
   }
 
   *idle(seconds) { this.doing = 'Waiting'; yield* this.stopLegs(); yield* this.hold(seconds); }

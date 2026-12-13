@@ -3,6 +3,22 @@
 import { HZ, REST, SERVOS } from './brain.js';
 
 const PROPS = ['ball', 'cup', 'block', 'keys'];
+
+// Adds the optional claw (the text of sim/claw.xml) to the robot model text.
+export function withClaw(xml, claw) {
+  const section = (name, next) => {
+    const a = claw.indexOf('\n', claw.indexOf(`<!-- ${name}`)) + 1;
+    return claw.slice(a, next ? claw.indexOf(`<!-- ${next}`) : claw.length);
+  };
+  const put = (text, before, what) => {
+    const i = text.indexOf(before);
+    if (i < 0) throw new Error(`robot.xml has no "${before.trim()}"`);
+    return text.slice(0, i) + what + text.slice(i);
+  };
+  let out = put(xml, '      <!-- LEFT ARM', section('BODY', 'ACTUATOR'));
+  out = put(out, '  </actuator>', section('ACTUATOR', 'EQUALITY'));
+  return put(out, '  <actuator>', section('EQUALITY'));
+}
 const STAND_Z = 0.12;
 
 export class SimBody {
@@ -25,6 +41,9 @@ export class SimBody {
       sens: Object.fromEntries(['imu_gyro', 'imu_acc', 'foot_l', 'foot_r'].map((n) => [n, id('mjOBJ_SENSOR', n)])),
       props: Object.fromEntries(PROPS.map((n) => [n, id('mjOBJ_BODY', n)])),
     };
+    // the claw add-on, if this model has it
+    const clawAct = mujoco.mj_name2id(m, T.mjOBJ_ACTUATOR.value, 'claw');
+    this.ids.claw = clawAct >= 0 ? { act: clawAct, jnt: id('mjOBJ_JOINT', 'claw_l') } : null;
     this.ids.propJoint = Object.fromEntries(PROPS.map((n) => {
       const b = this.ids.props[n];
       for (let j = 0; j < m.njnt; j++) if (m.jnt_bodyid[j] === b) return [n, j];
@@ -56,6 +75,8 @@ export class SimBody {
       const a = this.ids.act[i];
       ctrl[a] = Math.min(range[2 * a + 1], Math.max(range[2 * a], t[n]));
     });
+    const c = this.ids.claw;
+    if (c && t.claw != null) ctrl[c.act] = Math.min(range[2 * c.act + 1], Math.max(range[2 * c.act], t.claw));
   }
 
   // One control period (20 ms) of physics.
@@ -87,6 +108,8 @@ export class SimBody {
       gyro: v3(S.imu_gyro), accel: v3(S.imu_acc), // tilt sensor
       feet: { l: sd[adr[S.foot_l]], r: sd[adr[S.foot_r]] }, // foot switches (newtons)
       battery: this.battery,
+      // claw opening, read from a wire soldered to the claw servo's position sensor (a common $0 hack)
+      claw: this.ids.claw ? d.qpos[m.jnt_qposadr[this.ids.claw.jnt]] : undefined,
       seen: this.look(p, heading),
     };
   }
@@ -145,7 +168,17 @@ export class SimBody {
     const qpos = this.data.qpos, qvel = this.data.qvel;
     qpos.set([start[0], start[1], 0.026, 1, 0, 0, 0], q);
     const dx = p[0] - start[0], dy = p[1] - start[1], n = Math.hypot(dx, dy);
-    qvel.set([0.32 * dx / n, 0.32 * dy / n, 0, 0, 0, 0], a);
+    qvel.set([0.4 * dx / n, 0.4 * dy / n, 0, 0, 0, 0], a);   // (the ball slows down as it rolls)
+    this.mj.mj_forward(this.model, this.data);
+  }
+
+  // Put a thing somewhere on the floor (for tests).
+  place(name, x, y) {
+    const q = this.model.jnt_qposadr[this.ids.propJoint[name]], a = this.model.jnt_dofadr[this.ids.propJoint[name]];
+    const qpos = this.data.qpos, qvel = this.data.qvel;
+    qpos[q] = x; qpos[q + 1] = y;
+    qpos.set([1, 0, 0, 0], q + 3);
+    for (let i = 0; i < 6; i++) qvel[a + i] = 0;
     this.mj.mj_forward(this.model, this.data);
   }
 

@@ -26,12 +26,23 @@ const BODY_ACTIONS = {
   wait: 'stand still (set "seconds")',
   stop: 'stop moving and stand still',
 };
+const CLAW_ACTIONS = {
+  grab: 'pick up a thing with your claw (set "thing"). You walk up to it, line up and squeeze. You drag it along as you walk.',
+  drop: 'let go of what your claw is holding',
+};
 const MIND_ACTIONS = {
   guard_on: 'start guard mode: stay where you are and watch the room, and report anything that happens',
   guard_off: 'stop guard mode',
   set_timer: 'start a timer (set "seconds", and "about" to what it is for). You will be told when it goes off.',
 };
-const ACTIONS = { ...BODY_ACTIONS, ...MIND_ACTIONS };
+const ACTIONS = { ...BODY_ACTIONS, ...CLAW_ACTIONS, ...MIND_ACTIONS };
+const actionsFor = (claw) => ({ ...BODY_ACTIONS, ...(claw ? CLAW_ACTIONS : {}), ...MIND_ACTIONS });
+
+function planSchema(claw) {
+  const schema = structuredClone(PLAN_SCHEMA);
+  schema.properties.do.items.properties.action.enum = Object.keys(actionsFor(claw));
+  return schema;
+}
 
 export const PLAN_SCHEMA = {
   type: 'object',
@@ -68,7 +79,11 @@ export const PLAN_SCHEMA = {
   required: ['thought', 'say', 'do', 'then'],
 };
 
-export const SYSTEM = `You are the mind of a small walking robot, about 21 cm (8 inches) tall, with a webcam for a head, two arms, and two short legs that shuffle. You have no hands, so you can't pick things up. You live on a desk or the floor with the person you belong to.
+export function systemPrompt({ claw = false } = {}) {
+  const hands = claw
+    ? 'You have a small claw low on your front, just above the floor: you can grab small things on the floor (a ball, a block, keys) and drag them along as you walk. Your arms are too short to reach the floor.'
+    : "You have no hands, so you can't pick things up.";
+  return `You are the mind of a small walking robot, about 21 cm (8 inches) tall, with a webcam for a head, two arms, and two short legs that shuffle. ${hands} You live on a desk or the floor with the person you belong to.
 
 Your body runs on its own: it keeps its balance, reacts to pokes and falls by itself, and has feelings (energy, boredom, loneliness). You think all the time. Sometimes you're woken because something happened; other times it's just a quiet moment, and you get to think about whatever you like. Each message tells you how you feel, what you see (with a picture from your eye camera), what happened, and your recent thoughts.
 
@@ -89,10 +104,13 @@ Rules:
 - If you can't do something (you fell over, someone is holding you), say so kindly.
 - Your feelings are real to you: when bored, find something fun to do; when lonely, go to the person or talk to them.
 
+${claw ? '- To bring something to the person: grab it, go_to you, then drop it.\n' : ''}
 Actions:
-${Object.entries(ACTIONS).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
+${Object.entries(actionsFor(claw)).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
 
 Answer with JSON only: {"thought": "...", "say": "...", "do": [...], "messages": [], "remember": [], "then": "done"}`;
+}
+export const SYSTEM = systemPrompt();
 
 // What the vision system calls each thing it can recognize.
 const LABELS = {
@@ -245,6 +263,7 @@ export class Thinker {
     if (e.kind === 'heard') return this.remember(t, `You said: "${e.text}"`);
     if (e.kind === 'said') return this.remember(t, `I said: "${e.text}"`);
     if (e.kind === 'message') return;
+    if (e.kind === 'did') return this.remember(t, e.text);
     if (e.kind === 'felt') {
       this.remember(t, e.text);
       if (/started to fall|caught myself/.test(e.text)) return;   // wait to see how the fall ends
@@ -322,7 +341,8 @@ export class Thinker {
     try {
       const fastLeft = this.budget.left(this.models.fast) / (this.budget.perDay[this.models.fast] ?? Infinity);
       const noBackup = lane === 'background' && fastLeft < 0.5;    // keep the fast lane's allowance for you
-      const { json, ms, usage, model } = await ask({ system: SYSTEM, text, image, schema: PLAN_SCHEMA, signal: this.controller.signal, noBackup });
+      const claw = b.hasClaw;
+      const { json, ms, usage, model } = await ask({ system: systemPrompt({ claw }), text, image, schema: planSchema(claw), signal: this.controller.signal, noBackup });
       this.budget.spend(model ?? this.models[lane]);
       this.stats.calls++; this.stats.ms += ms; this.stats.tokens += usage?.total_tokens ?? 0;
       if (lane === 'background') this.stats.background++;
@@ -398,6 +418,7 @@ export class Thinker {
     if (!this.plan.length) { if (this.then === 'check') { this.then = 'done'; this.trigger({ kind: 'check', why: 'I did that. Decide what next.', priority: 2 }); } return; }
     const step = { ...this.plan.shift() };
     if (step.thing) step.thing = this.resolve(step.thing);
+    if (step.action === 'drop' && b.holding) step.thing = b.holding;   // (so it remembers what it put down)
     const tag = ++this.tags;
     const err = b.act(step, tag);
     if (err) {
@@ -451,7 +472,7 @@ export class Thinker {
     L.push(`Time: ${clock.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}, ${clock.toLocaleDateString('en-US', { weekday: 'long' })}.`);
     const body = { ok: 'standing on my feet', lifted: 'being held up in the air by someone',
       falling: 'falling!', fallen: 'lying on the floor, I fell over and can\'t get up alone' }[b.state];
-    L.push(`My body: ${body}. Doing now: ${b.doing}.${b.guard ? ' Guard mode is ON.' : ''}`);
+    L.push(`My body: ${body}. Doing now: ${b.doing}.${b.guard ? ' Guard mode is ON.' : ''}${b.holding ? ` My claw is holding the ${b.holding}.` : ''}`);
     if (this.step) L.push(`My current steps: ${[this.step.step, ...this.plan].map(describe).join(', then ')}.`);
     if (this.unfinished) L.push(`Unfinished: I was trying to ${this.unfinished}.`);
     if (this.timers.length) L.push(`My timers: ${this.timers.map((x) => `"${x.about}" goes off in ${Math.round(x.at - t)} s`).join('; ')}.`);

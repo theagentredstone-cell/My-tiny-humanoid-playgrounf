@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import loadMujoco from './vendor/mujoco.js';
 import { Brain, HZ } from './brain.js';
-import { SimBody } from './simbody.js';
+import { SimBody, withClaw } from './simbody.js';
 import { Thinker, Budget } from './thinker.js';
 import { makeAsk, GEMINI_URL } from './llm.js';
 
@@ -38,11 +38,15 @@ async function start() {
     $('progress').textContent = `${(got / 1e6).toFixed(1)}${total ? ` of ${(total / 1e6).toFixed(1)}` : ''} MB`;
   });
   const mujoco = await loadMujoco({ wasmBinary });
-  const [xml, dials] = await Promise.all([
+  const claw = store.get('robot-claw') === true;
+  const [xml, dials, clawXml] = await Promise.all([
     fetchFirst(['./robot.xml', '../sim/robot.xml']),
     fetchFirst(['./walk_dials.json', '../sim/walk_dials.json'], 'json'),
+    claw ? fetchFirst(['./claw.xml', '../sim/claw.xml']) : null,
   ]);
-  const body = new SimBody(mujoco, xml);
+  const body = new SimBody(mujoco, claw ? withClaw(xml, clawXml) : xml);
+  $('clawOpt').checked = claw;
+  $('clawOpt').addEventListener('change', () => { store.set('robot-claw', $('clawOpt').checked); location.reload(); });
   const brain = new Brain(dials.dials);
   const view = makeView(body);
   const mind = makeMind(body, brain, view);
@@ -371,9 +375,13 @@ const PHRASES = {
     'turn left', 'walk forward', 'dance', 'good robot', 'take a nap', 'stop'],
   ai: ["How's it going?", 'Can you find my keys?', 'Set a timer for 1 minute', 'What do you see?',
     'Keep guard for me', 'You can stop guarding', 'Tell me a joke', 'Go check out the green block'],
+  clawSimple: ['bring me the ball', 'pick up the block', 'drop it'],
+  clawAi: ['Bring me the red ball', 'Can you fetch the green block?'],
 };
 function setPhrases(ai) {
-  $('phrases').innerHTML = PHRASES[ai ? 'ai' : 'simple'].map((p) => `<button type="button" class="chip">${p}</button>`).join('');
+  const claw = $('clawOpt').checked;
+  const list = [...(claw ? PHRASES[ai ? 'clawAi' : 'clawSimple'] : []), ...PHRASES[ai ? 'ai' : 'simple']];
+  $('phrases').innerHTML = list.map((p) => `<button type="button" class="chip">${p}</button>`).join('');
   $('words').placeholder = ai ? 'Say anything' : 'Try: find my keys';
 }
 

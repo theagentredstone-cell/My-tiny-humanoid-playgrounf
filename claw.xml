@@ -1,0 +1,32 @@
+<!-- Claw add-on: one extra micro servo (SG90, ~9 g, ~$3) opening two jaws in front of the feet,
+     about half a centimetre above the floor. Both jaws are geared together, so one servo moves both.
+     It is optional: web/simbody.js (withClaw) and sim/claw.py put these three parts into robot.xml.
+     Joint claw_l: 0 = jaws parallel, + = open (1.0 = about 13 cm between the tips), - = squeezed shut. -->
+
+<!-- BODY: goes inside the torso -->
+      <geom name="claw_mount" type="box" size="0.018 0.014 0.004" pos="0.046 0 -0.041" mass="0.004" material="accent"/>
+      <geom name="claw_bracket" type="box" size="0.005 0.026 0.03" pos="0.062 0 -0.07" mass="0.005" material="accent"/>
+      <geom class="visual" type="box" size="0.006 0.011 0.012" pos="0.062 0 -0.062" mass="0.009" material="servo"/>
+      <body name="jaw_l" pos="0.067 0.02 -0.103">
+        <joint name="claw_l" axis="0 0 1" range="-0.4 1.0" damping="0.01"/>
+        <geom name="jaw_l" type="box" size="0.025 0.002 0.012" pos="0.025 0 0" mass="0.003" friction="1.1 0.02 0.002" condim="4" material="accent"/>
+        <geom name="pad_l" type="box" size="0.012 0.002 0.012" pos="0.03 -0.004 0" mass="0.001" friction="1.2 0.02 0.002" condim="4" rgba="0.15 0.15 0.15 1"/>
+        <geom name="tip_l" type="box" size="0.009 0.002 0.012" pos="0.054 -0.007 0" euler="0 0 -1.0" mass="0.001" friction="1.1 0.02 0.002" condim="4" material="accent"/>
+      </body>
+      <body name="jaw_r" pos="0.067 -0.02 -0.103">
+        <joint name="claw_r" axis="0 0 1" range="-1.0 0.4" damping="0.01"/>
+        <geom name="jaw_r" type="box" size="0.025 0.002 0.012" pos="0.025 0 0" mass="0.003" friction="1.1 0.02 0.002" condim="4" material="accent"/>
+        <geom name="pad_r" type="box" size="0.012 0.002 0.012" pos="0.03 0.004 0" mass="0.001" friction="1.2 0.02 0.002" condim="4" rgba="0.15 0.15 0.15 1"/>
+        <geom name="tip_r" type="box" size="0.009 0.002 0.012" pos="0.054 0.007 0" euler="0 0 1.0" mass="0.001" friction="1.1 0.02 0.002" condim="4" material="accent"/>
+      </body>
+
+<!-- ACTUATOR: goes inside <actuator> -->
+    <position name="claw" joint="claw_l" ctrlrange="-0.4 1.0" kp="2" forcerange="-0.15 0.15"/>
+
+<!-- EQUALITY: goes inside <mujoco>; the right jaw mirrors the left one (they're geared together) -->
+  <equality>
+    <joint joint1="claw_r" joint2="claw_l" polycoef="0 -1 0 0 0" solref="0.005 1"/>
+  </equality>
+  <contact>
+    <exclude body1="jaw_l" body2="jaw_r"/>
+  </contact>

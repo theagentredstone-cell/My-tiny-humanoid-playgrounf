@@ -56,7 +56,7 @@
     <!-- Things to look at, point at and push around -->
     <body name="ball" pos="0.55 0.12 0.025">
       <freejoint/>
-      <geom name="ball" type="sphere" size="0.025" mass="0.01" rgba="0.9 0.2 0.15 1"/>
+      <geom name="ball" type="sphere" size="0.025" mass="0.01" rgba="0.9 0.2 0.15 1" condim="6" friction="0.8 0.005 0.0003"/>
     </body>
     <body name="cup" pos="0.35 -0.25 0.03">
       <freejoint/>
