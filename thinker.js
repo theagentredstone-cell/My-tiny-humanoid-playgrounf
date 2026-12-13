@@ -99,10 +99,14 @@ Rules:
 - If asked where something is, use find. If asked a question, answer it briefly out loud.
 - For a timer, use set_timer with the time in seconds. When it goes off, tell the person (go to them if they're far).
 - On guard, stay put and watch; report anything that moves or anyone who shows up, to the person or to a friend. When the person comes back, tell them right away what happened while they were gone.
+- Other robots may share the room. They hear you when you talk near them, and you hear them. Chat with them a little if you like, but keep it short, don't go back and forth forever, and the person always comes first.
 - Friends are other AIs you can text with "messages". Answer them when they write to you, but don't send thank-you or goodbye messages just to be polite.
 - Put names, facts or tricks worth keeping in "remember".
 - If you can't do something (you fell over, someone is holding you), say so kindly.
-- Your feelings are real to you: when bored, find something fun to do; when lonely, go to the person or talk to them.
+- Your feelings are real to you: when bored, do something interesting or useful (explore, check on things, look for something to do); when lonely, go to the person or talk to them.
+- Never drop a job the person gave you just because you're bored; finish it first.
+- Don't dance unless the person asks, or something really exciting happened.
+- Your body already makes its own little reaction sounds (like "Whoa!" or "Hey!"). Don't repeat them; only speak when you have something new to say.
 
 ${claw ? '- To bring something to the person: grab it, go_to you, then drop it.\n' : ''}
 Actions:
@@ -204,6 +208,18 @@ export class Thinker {
   hear(text) {
     if (this.brain.listen(text)) { this.plan = []; this.step = null; this.unfinished = null; }
     this.trigger({ kind: 'heard', why: `You just said: "${text}"`, words: text, priority: 3 });
+  }
+
+  // Another robot in the room said something within earshot.
+  hearRobot(from, text) {
+    const t = this.brain.t;
+    this.brain.hearRobot(from, text);
+    this.remember(t, `${from} (another robot) said: "${text}"`);
+    // keep robot chatter short: at most 4 replies a minute, and not to the same robot within 8 s
+    this.robotChat = (this.robotChat ?? []).filter((x) => t - x < 60);
+    if (this.robotChat.length >= 4 || t - (this.last.robot?.[from] ?? -1e9) < 8) return;
+    this.robotChat.push(t); (this.last.robot ??= {})[from] = t;
+    this.trigger({ kind: 'robot', why: `${from}, another robot, just said: "${text}"`, priority: 2, from });
   }
 
   // A text from another AI (for example Fletcher, on the computer).
@@ -393,7 +409,13 @@ export class Thinker {
       this.onMessage(to, text);
     }
     if (changed) this.onMemory(this.memory);
-    const steps = (Array.isArray(plan.do) ? plan.do : []).filter((s) => s && ACTIONS[s.action]).slice(0, 6);
+    let steps = (Array.isArray(plan.do) ? plan.do : []).filter((s) => s && ACTIONS[s.action]).slice(0, 6);
+    // A job the person gave it is protected: a bored or idle thought can't replace it.
+    const ownIdea = ['quiet', 'want', 'saw', 'robot'].includes(reason.kind);
+    if (steps.length && ownIdea && this.planBy === 'you' && (this.step || this.plan.length)) {
+      this.remember(t, 'I kept going with what I was asked to do');
+      steps = [];
+    }
     const check = plan.then === 'check';
     this.chain = reason.kind === 'heard' ? 0 : this.chain + (check ? 1 : 0);
     this.then = check && steps.length && this.chain < 5 ? 'check' : 'done';
@@ -404,6 +426,8 @@ export class Thinker {
     if (steps.length && this.step && same(steps[0], this.step.step)) { this.plan = steps.slice(1); return; }
     if (steps.length && !this.step && this.plan.length && same(steps[0], this.plan[0])) { this.plan = steps; return; }
     if (steps.length) {
+      // who this job is for: the person (protected), or its own idea; follow-ups keep the owner
+      if (!['check', 'failed', 'resume'].includes(reason.kind)) this.planBy = ownIdea || reason.kind === 'felt' ? 'self' : 'you';
       this.plan = steps; this.step = null; this.unfinished = null;
       if (b.state === 'ok') this.next();
     }
@@ -450,25 +474,31 @@ export class Thinker {
   resolve(thing) {
     const b = this.brain;
     const t = String(thing).toLowerCase().trim().replace(/^(the|a|an|my|your) /, '');
-    const known = new Set([...(b.s?.seen ?? []).map((o) => o.name), ...Object.keys(b.memory), ...Object.keys(LABELS)]);
-    if (known.has(t)) return t;
+    // lower-case name -> the name the body uses (robot names have capitals; longest names first)
+    const names = [...(b.s?.seen ?? []).map((o) => o.name), ...Object.keys(b.memory), ...Object.keys(LABELS)];
+    const known = new Map(names.sort((x, y) => y.length - x.length).map((n) => [n.toLowerCase(), n]));
+    if (known.has(t)) return known.get(t);
     if (PEOPLE.includes(t)) return 'you';
     const means = this.memory.words[t];
     for (const text of [means, t]) {
       if (!text) continue;
-      for (const k of known) if (new RegExp(`\\b${k}`).test(text.toLowerCase())) return k;
+      for (const [k, real] of known) if (new RegExp(`\\b${k}`).test(text.toLowerCase())) return real;
       for (const [k, label] of Object.entries(LABELS)) if (label.split(' ').some((w) => w.length > 3 && text.toLowerCase().includes(w) && w !== 'from')) return k;
     }
     return t;
   }
 
-  label(name) { return this.settings.labels?.[name] ?? LABELS[name] ?? name; }
+  label(name, kind) {
+    if (kind === 'robot') return `another little robot like you, named ${name}`;
+    return this.settings.labels?.[name] ?? LABELS[name] ?? `a ${name}`;
+  }
 
   // The message the model reads: everything it needs, every time (the model itself remembers nothing).
   context(reason) {
     const b = this.brain, s = b.s, t = b.t, f = b.feel;
     const L = [];
     const clock = this.settings.clock();
+    if (this.settings.name) L.push(`My name: ${this.settings.name}.`);
     L.push(`Time: ${clock.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}, ${clock.toLocaleDateString('en-US', { weekday: 'long' })}.`);
     const body = { ok: 'standing on my feet', lifted: 'being held up in the air by someone',
       falling: 'falling!', fallen: 'lying on the floor, I fell over and can\'t get up alone' }[b.state];
@@ -479,14 +509,14 @@ export class Thinker {
     L.push(`Feelings: energy ${Math.round(f.energy * 100)}%, bored: ${level(f.bored)}, lonely: ${level(f.lonely)}, startled: ${level(f.startled)}.`);
     const seen = s?.seen ?? [];
     L.push('Things I can see right now (the picture is from my eye camera, low down near the floor):');
-    if (seen.length) for (const o of seen) L.push(`- ${o.name} (${this.label(o.name)}): ${where(o)}`);
+    if (seen.length) for (const o of seen) L.push(`- ${o.name} (${this.label(o.name, o.kind)}): ${where(o)}`);
     else L.push('- nothing I recognize');
     const out = Object.entries(b.memory).filter(([n]) => !seen.some((o) => o.name === n));
     if (out.length) {
       L.push("Things I remember but can't see now:");
       for (const [n, m] of out) {
         const near = m.dist < 0.25 && t - m.seen < 20;
-        L.push(`- ${n} (${this.label(n)}): ${near ? 'right by my feet, too low for my camera' : `last seen ${ago(t - m.seen)}, ${Math.round(m.dist * 100)} cm from me then`}`);
+        L.push(`- ${n} (${this.label(n, m.kind)}): ${near ? 'right by my feet, too low for my camera' : `last seen ${ago(t - m.seen)}, ${Math.round(m.dist * 100)} cm from me then`}`);
       }
     }
     const friends = Object.entries(this.friends);

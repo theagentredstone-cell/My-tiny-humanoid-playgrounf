@@ -1,14 +1,25 @@
-// Playground page: runs the physics, the robot's brain, the 3D view and the buttons.
+// Playground page: runs the physics, the robots' brains, the 3D view and the buttons.
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import loadMujoco from './vendor/mujoco.js';
-import { Brain, HZ } from './brain.js';
-import { SimBody, withClaw } from './simbody.js';
+import { HZ } from './brain.js';
+import { SimWorld } from './simbody.js';
+import { buildWorld, ROBOT_NAMES } from './world.js';
+import { Room } from './room.js';
 import { Thinker, Budget } from './thinker.js';
 import { makeAsk, GEMINI_URL } from './llm.js';
 
 const $ = (id) => document.getElementById(id);
 const stage = $('stage');
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: not saved */ } },
+  del(k) { try { localStorage.removeItem(k); } catch { /* nothing saved */ } },
+};
+const ui = { selected: 0 };
+// where the robots start, facing each other a little
+const SPOTS = [[0, 0, 0], [0.45, -0.05, Math.PI], [0.22, 0.42, -Math.PI / 2]];
+const VOICES = [1.6, 1.15, 1.95];   // each robot gets its own pitch
 
 async function fetchFirst(paths, as) {
   for (const p of paths) {
@@ -39,18 +50,23 @@ async function start() {
   });
   const mujoco = await loadMujoco({ wasmBinary });
   const claw = store.get('robot-claw') === true;
+  const count = Math.min(3, Math.max(1, Number(store.get('robot-count')) || 1));
   const [xml, dials, clawXml] = await Promise.all([
     fetchFirst(['./robot.xml', '../sim/robot.xml']),
     fetchFirst(['./walk_dials.json', '../sim/walk_dials.json'], 'json'),
     claw ? fetchFirst(['./claw.xml', '../sim/claw.xml']) : null,
   ]);
-  const body = new SimBody(mujoco, claw ? withClaw(xml, clawXml) : xml);
+  const built = buildWorld(xml, {
+    robots: ROBOT_NAMES.slice(0, count).map((name, i) => ({ name, x: SPOTS[i][0], y: SPOTS[i][1], yaw: SPOTS[i][2] })),
+    claw: claw ? clawXml : null,
+  });
+  const world = new SimWorld(mujoco, built.xml, built);
+  const room = new Room(world, dials.dials);
   $('clawOpt').checked = claw;
-  $('clawOpt').addEventListener('change', () => { store.set('robot-claw', $('clawOpt').checked); location.reload(); });
-  const brain = new Brain(dials.dials);
-  const view = makeView(body);
-  const mind = makeMind(body, brain, view);
-  wireControls(body, brain, mind);
+  $('robots').value = String(count);
+  const view = makeView(world, room);
+  const mind = makeMind(room, view);
+  wireControls(world, room, mind);
   $('loading').remove();
 
   let last = performance.now(), acc = 0;
@@ -58,19 +74,19 @@ async function start() {
   const frame = (now) => {
     acc += Math.min(0.1, (now - last) / 1000); last = now;
     let n = 0;
-    body.viewer = view.camera.position.toArray();
-    while (acc >= tick && n < 6) { body.setTargets(brain.tick(body.senses())); mind.tick(); body.step(); acc -= tick; n++; }
+    world.viewer = view.camera.position.toArray();
+    while (acc >= tick && n < 6) { room.tick(); acc -= tick; n++; }
     if (n === 6) acc = 0;   // slow device: run slower than real time instead of falling behind
     view.draw();
-    showMind(brain, body, mind);
+    showMind(room, mind, view);
     requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
 }
 
 // ---- 3D view ------------------------------------------------------------------------------------
-function makeView(body) {
-  const { model: m, data: d } = body;
+function makeView(world, room) {
+  const { model: m, data: d } = world;
   THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -133,8 +149,12 @@ function makeView(body) {
 
   const eyeCam = new THREE.PerspectiveCamera(60, 4 / 3, 0.005, 20);
   eyeCam.matrixAutoUpdate = false;
-  const torsoId = body.ids.torso, eyeId = body.ids.eye;
   const inset = { w: 0, h: 0 };
+  const placeEye = (bot) => {
+    const e = bot.body.ids.eye, cp = d.cam_xpos, cm = d.cam_xmat.subarray(9 * e, 9 * e + 9);
+    eyeCam.matrix.set(cm[0], cm[1], cm[2], cp[3 * e], cm[3], cm[4], cm[5], cp[3 * e + 1], cm[6], cm[7], cm[8], cp[3 * e + 2], 0, 0, 0, 1);
+    eyeCam.matrixWorldNeedsUpdate = true;
+  };
 
   const resize = () => {
     const w = stage.clientWidth, h = stage.clientHeight;
@@ -146,6 +166,10 @@ function makeView(body) {
   new ResizeObserver(resize).observe(stage);
   resize();
 
+  // ---- your hand: tap to poke or flick, press and drag to carry ----
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), ground = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), hit3 = new THREE.Vector3();
+  const drag = { down: null, active: false, target: null };
+
   const follow = new THREE.Vector3();
   const draw = () => {
     const xp = d.geom_xpos, xm = d.geom_xmat;
@@ -154,11 +178,13 @@ function makeView(body) {
       mesh.matrix.set(R[0], R[1], R[2], xp[3 * g], R[3], R[4], R[5], xp[3 * g + 1], R[6], R[7], R[8], xp[3 * g + 2], 0, 0, 0, 1);
       mesh.matrixWorldNeedsUpdate = true;
     }
-    // camera follows the robot
-    const p = body.pos(torsoId);
-    follow.set(p[0], p[1], 0.09);
-    const delta = follow.clone().sub(controls.target).multiplyScalar(0.08);
-    controls.target.add(delta); camera.position.add(delta);
+    // the camera follows the robot you're watching (not while you're dragging something)
+    const bot = room.bots[ui.selected], p = bot.body.pos(bot.body.ids.torso);
+    if (!drag.active) {
+      follow.set(p[0], p[1], 0.09);
+      const delta = follow.clone().sub(controls.target).multiplyScalar(0.08);
+      controls.target.add(delta); camera.position.add(delta);
+    }
     controls.update();
     sun.position.set(p[0] + 0.6, p[1] - 0.4, 1.4); sun.target.position.set(p[0], p[1], 0);
 
@@ -167,10 +193,8 @@ function makeView(body) {
     renderer.setViewport(0, 0, W, H);
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, camera);
-    // what the robot's webcam sees
-    const cp = d.cam_xpos, cm = d.cam_xmat.subarray(9 * eyeId, 9 * eyeId + 9);
-    eyeCam.matrix.set(cm[0], cm[1], cm[2], cp[3 * eyeId], cm[3], cm[4], cm[5], cp[3 * eyeId + 1], cm[6], cm[7], cm[8], cp[3 * eyeId + 2], 0, 0, 0, 1);
-    eyeCam.matrixWorldNeedsUpdate = true;
+    // what the watched robot's webcam sees
+    placeEye(bot);
     const x = W - inset.w - 10, y = 10;
     renderer.setScissorTest(true);
     renderer.setScissor(x - 3, y - 3, inset.w + 6, inset.h + 6); renderer.setClearColor(0xffffff); renderer.clear();
@@ -179,33 +203,76 @@ function makeView(body) {
     renderer.setScissorTest(false);
   };
 
-  // taps: poke the robot, flick things
-  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
-  let downAt = null;
-  renderer.domElement.addEventListener('pointerdown', (e) => { downAt = { x: e.clientX, y: e.clientY, t: performance.now() }; });
-  renderer.domElement.addEventListener('pointerup', (e) => {
-    if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 8 || performance.now() - downAt.t > 450) return;
+  // screen position of a point in the room (for speech bubbles); null if behind the camera
+  const v = new THREE.Vector3();
+  const project = (p) => {
+    v.set(p[0], p[1], p[2]).project(camera);
+    if (v.z > 1) return null;
+    return [(v.x + 1) / 2 * stage.clientWidth, (1 - v.y) / 2 * stage.clientHeight];
+  };
+
+  const aim = (e) => {
     const r = renderer.domElement.getBoundingClientRect();
     ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     ray.setFromCamera(ndc, camera);
+  };
+  const whatIsHit = () => {
     const hit = ray.intersectObjects(meshes, false)[0];
-    if (!hit) return;
-    const dir = [hit.point.x - camera.position.x, hit.point.y - camera.position.y];
+    if (!hit) return null;
     const { root } = hit.object.userData;
-    if (root === torsoId) body.poke(hit.point.toArray(), dir);
-    else {
-      const name = Object.entries(body.ids.props).find(([, b]) => b === root)?.[0];
-      if (name) body.flick(name, dir, name === 'ball' ? 0.55 : 0.35);
+    const bot = room.bots.find((b) => b.body.ids.torso === root);
+    if (bot) return { bot, point: hit.point };
+    const prop = world.props.find((p) => p.id === root);
+    return prop ? { prop, point: hit.point } : null;
+  };
+  const floorPoint = () => (ray.ray.intersectPlane(ground, hit3) ? [hit3.x, hit3.y] : null);
+  // capture phase, so this runs before the camera controls decide to spin the view
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.target !== renderer.domElement) return;
+    aim(e);
+    const target = whatIsHit();
+    drag.down = { x: e.clientX, y: e.clientY, t: performance.now() };
+    drag.target = target; drag.active = false;
+    if (target) { controls.enabled = false; try { renderer.domElement.setPointerCapture(e.pointerId); } catch { /* fine */ } }
+  }, { capture: true });
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    if (!drag.target || !drag.down) return;
+    if (!drag.active && Math.hypot(e.clientX - drag.down.x, e.clientY - drag.down.y) > 8) {
+      drag.active = true;
+      if (drag.target.prop) world.takeThing(drag.target.prop.name);
+      else drag.target.bot.body.pickUp();
     }
+    if (!drag.active) return;
+    aim(e);
+    const f = floorPoint();
+    if (!f) return;
+    if (drag.target.prop) world.moveHand(f[0], f[1]);
+    else drag.target.bot.body.carryTo(f[0], f[1]);
   });
+  const release = (e) => {
+    if (drag.active) {
+      if (drag.target.prop) world.dropThing();
+      else drag.target.bot.body.putDown();
+    } else if (drag.target && drag.down && performance.now() - drag.down.t < 450) {
+      // a quick tap: poke a robot, flick a thing
+      const pt = drag.target.point, dir = [pt.x - camera.position.x, pt.y - camera.position.y];
+      if (drag.target.bot) drag.target.bot.body.poke(pt.toArray(), dir);
+      else world.flick(drag.target.prop.name, dir, drag.target.prop.kind === 'ball' || drag.target.prop.name === 'ball' ? 0.55 : 0.35);
+    }
+    drag.down = null; drag.target = null; drag.active = false; controls.enabled = true;
+    try { renderer.domElement.releasePointerCapture(e.pointerId); } catch { /* not captured */ }
+  };
+  renderer.domElement.addEventListener('pointerup', release);
+  renderer.domElement.addEventListener('pointercancel', release);
 
-  // a picture from the robot's eye, for the thinking brain
+  // a picture from a robot's eye, for its thinking brain
   const rt = new THREE.WebGLRenderTarget(320, 240);
   rt.texture.colorSpace = THREE.SRGBColorSpace;
   const px = new Uint8Array(320 * 240 * 4), snap = document.createElement('canvas');
   snap.width = 320; snap.height = 240;
   const sctx = snap.getContext('2d'), img = sctx.createImageData(320, 240);
-  const snapshot = () => {
+  const snapshot = (bot) => {
+    placeEye(bot);
     renderer.setRenderTarget(rt); renderer.render(scene, eyeCam);
     renderer.readRenderTargetPixels(rt, 0, 0, 320, 240, px); renderer.setRenderTarget(null);
     for (let y = 0; y < 240; y++) img.data.set(px.subarray((239 - y) * 1280, (240 - y) * 1280), y * 1280);   // rows come upside down
@@ -213,50 +280,49 @@ function makeView(body) {
     return snap.toDataURL('image/jpeg', 0.75).split(',')[1];
   };
 
-  return { camera, draw, snapshot };
+  return { camera, draw, snapshot, project };
 }
 
 // ---- the thinking brain (an AI model, with your Gemini key) -----------------------------------------
 const FAST = 'gemini-3.5-flash-lite', BACKGROUND = 'gemma-4-26b-a4b-it';
 const PER_DAY = { [FAST]: 500, [BACKGROUND]: 1500 };   // free plan, as reported; check yours in Google AI Studio
-const store = {
-  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode: not saved */ } },
-  del(k) { try { localStorage.removeItem(k); } catch { /* nothing saved */ } },
-};
 const ON_TEXT = 'On: Gemini 3.5 Flash Lite answers you, Gemma 4 thinks in between.';
 const PAGES_URL = 'https://theagentredstone-cell.github.io/My-tiny-humanoid-playgrounf/';
 
-function makeMind(body, brain, view) {
-  const mind = { thinker: null, lane: null };
+function makeMind(room, view) {
+  const mind = { lanes: {}, on: false };
   const budget = new Budget({ perDay: PER_DAY, saved: store.get('robot-budget') });
-  const memory = store.get('robot-memory') ?? {};
   let asks = null, statusTimer = null;
 
   const setStatus = (text, cls = '', revert = false) => {
     const el = $('aiStatus');
     el.textContent = text; el.className = cls;
     clearTimeout(statusTimer);
-    if (revert) statusTimer = setTimeout(() => { if (mind.thinker) setStatus(ON_TEXT, 'on'); }, 8000);
+    if (revert) statusTimer = setTimeout(() => { if (mind.on) setStatus(ON_TEXT, 'on'); }, 8000);
   };
   const settings = () => ({ continuous: $('continuous').checked, demoGap: $('pace').value === 'lively' ? 15 : null });
 
+  // each robot gets its own thinking brain (same key, same daily allowance, its own memory)
   function attach() {
-    mind.thinker = new Thinker({
-      brain, fast: asks.fast, background: asks.background, fastModel: FAST, backgroundModel: BACKGROUND, budget,
-      look: async () => view.snapshot(),
-      memory, onMemory: (m) => store.set('robot-memory', m),
-      settings: { ...settings(), labels: { you: 'the person, watching you through their screen; they are not in the picture' } },
-      onLog: (e) => {
-        mind.lane = e.kind === 'thinking' ? e.lane : null;
-        if (e.kind === 'answer') store.set('robot-budget', budget);
-        if (e.kind === 'error') {
-          const busy = /\b503\b/.test(e.text), limit = /\b429\b/.test(e.text);
-          setStatus(limit ? "Hit Google's free limit for now. Resting a bit." : busy ? 'Google is busy right now. It will keep trying.'
-            : `A thought didn't work: ${e.text.slice(0, 120)}`, 'bad', true);
-        }
-      },
-    });
+    for (const bot of room.bots) {
+      const key = `robot-memory-${bot.name}`;
+      bot.thinker = new Thinker({
+        brain: bot.brain, fast: asks.fast, background: asks.background, fastModel: FAST, backgroundModel: BACKGROUND, budget,
+        look: async () => view.snapshot(bot),
+        memory: store.get(key) ?? (bot.name === 'Robo' ? store.get('robot-memory') : null) ?? {},
+        onMemory: (m) => store.set(key, m),
+        settings: { ...settings(), name: bot.name, labels: { you: 'the person, watching you through their screen; they are not in the picture' } },
+        onLog: (e) => {
+          mind.lanes[bot.name] = e.kind === 'thinking' ? e.lane : null;
+          if (e.kind === 'answer') store.set('robot-budget', budget);
+          if (e.kind === 'error') {
+            const busy = /\b503\b/.test(e.text), limit = /\b429\b/.test(e.text);
+            setStatus(limit ? "Hit Google's free limit for now. Resting a bit." : busy ? 'Google is busy right now. It will keep trying.'
+              : `A thought didn't work: ${e.text.slice(0, 120)}`, 'bad', true);
+          }
+        },
+      });
+    }
   }
 
   async function turnOn(key) {
@@ -274,16 +340,18 @@ function makeMind(body, brain, view) {
       fast: makeAsk({ model: FAST, backups: ['gemini-flash-lite-latest'], key }),
       background: makeAsk({ model: BACKGROUND, backups: [FAST], key, timeoutMs: 20000 }),
     };
-    attach();
+    attach(); mind.on = true;
     $('aiOff').hidden = true; $('aiOn').hidden = false; $('key').value = '';
-    $('talkNote').textContent = 'Talk to it like a person: ask questions, ask for help, chat.';
+    $('talkNote').textContent = room.bots.length > 1
+      ? 'Talk to them like people. Each robot thinks for itself, so more robots use more of the free allowance.'
+      : 'Talk to it like a person: ask questions, ask for help, chat.';
     setPhrases(true);
     setStatus(ON_TEXT, 'on');
   }
 
   function turnOff() {
-    store.del('robot-key'); asks = null; mind.thinker = null; mind.lane = null;
-    Object.assign(brain, { quiet: false, onWant: null, mindBusy: false });
+    store.del('robot-key'); asks = null; mind.on = false; mind.lanes = {};
+    for (const bot of room.bots) { bot.thinker = null; Object.assign(bot.brain, { quiet: false, onWant: null, mindBusy: false }); }
     $('aiOff').hidden = false; $('aiOn').hidden = true;
     $('talkNote').textContent = 'Without the thinking brain it only knows simple words.';
     setPhrases(false);
@@ -292,14 +360,14 @@ function makeMind(body, brain, view) {
 
   $('keyForm').addEventListener('submit', (e) => { e.preventDefault(); const k = $('key').value.trim(); if (k) turnOn(k); });
   $('forget').addEventListener('click', turnOff);
-  for (const id of ['continuous', 'pace']) $(id).addEventListener('change', () => { if (mind.thinker) Object.assign(mind.thinker.settings, settings()); });
+  for (const id of ['continuous', 'pace']) $(id).addEventListener('change', () => { for (const b of room.bots) if (b.thinker) Object.assign(b.thinker.settings, settings()); });
 
-  mind.tick = () => mind.thinker?.tick();
-  mind.hear = (text) => (mind.thinker ? mind.thinker.hear(text) : brain.hear(text));
-  mind.reset = () => { if (asks) attach(); };          // a fresh brain needs its thinking brain plugged back in
+  mind.hear = (text) => room.say(text, $('to').value || null);
+  mind.reset = () => { room.reset(); if (asks) attach(); };      // fresh brains need their thinking brains plugged back in
   mind.usage = () => {
-    const next = mind.thinker && Number.isFinite(mind.thinker.nextQuiet) && mind.thinker.settings.continuous
-      ? ` Next quiet thought in about ${Math.max(0, Math.round(mind.thinker.nextQuiet - brain.t))} s.` : '';
+    const t = room.bots[ui.selected].thinker;
+    const next = t && Number.isFinite(t.nextQuiet) && t.settings.continuous
+      ? ` ${room.bots[ui.selected].name}'s next quiet thought in about ${Math.max(0, Math.round(t.nextQuiet - t.brain.t))} s.` : '';
     return `Used today: ${budget.used(FAST)} of about 500 answers and ${budget.used(BACKGROUND)} of about 1,500 quiet thoughts.${next}`;
   };
   // Claude's own pages can't reach Google; point to the copy that can
@@ -311,7 +379,7 @@ function makeMind(body, brain, view) {
   return mind;
 }
 
-// ---- the robot's mind on screen ------------------------------------------------------------------
+// ---- the robots' minds on screen ------------------------------------------------------------------
 const FEELINGS = [
   ['energy', 'Battery', (v) => v < 0.2],
   ['bored', 'Bored', (v) => v > 0.7],
@@ -321,53 +389,88 @@ const FEELINGS = [
 $('feelings').innerHTML = FEELINGS.map(([k, label]) =>
   `<div class="feel" id="f-${k}"><span>${label}</span><span class="bar"><i></i></span><b></b></div>`).join('');
 
-let shownLog = null, spokenLog = null, frameNo = 0;
-function showMind(brain, body, mind) {
+const bubbles = new Map();
+function bubbleFor(bot) {
+  if (!bubbles.has(bot)) {
+    const say = document.createElement('div'), think = document.createElement('div');
+    say.className = 'bub say'; think.className = 'bub think';
+    say.style.opacity = think.style.opacity = 0;
+    stage.append(say, think);
+    bubbles.set(bot, { say, think });
+  }
+  return bubbles.get(bot);
+}
+
+let shownLog = '', frameNo = 0;
+const spoken = new Map();
+function showMind(room, mind, view) {
+  const many = room.bots.length > 1;
+  // speech bubbles follow each robot's head (every frame, so they don't lag)
+  for (const bot of room.bots) {
+    const b = bot.brain, el = bubbleFor(bot), p = bot.body.pos(bot.body.ids.torso);
+    const at = view.project([p[0], p[1], p[2] + 0.13]);
+    const sayOn = !!at && b.bubble.sayUntil > b.t, thinkOn = !!at && b.bubble.thinkUntil > b.t && room.bots[ui.selected] === bot;
+    el.say.style.opacity = sayOn ? 1 : 0; el.think.style.opacity = thinkOn ? 1 : 0;
+    if (sayOn) {
+      el.say.style.left = `${at[0]}px`; el.say.style.top = `${at[1] - 6}px`;
+      el.say.replaceChildren(...(many ? [Object.assign(document.createElement('b'), { textContent: `${bot.name}:` })] : []), b.bubble.say);
+    }
+    if (thinkOn) { el.think.style.left = `${at[0]}px`; el.think.style.top = `${at[1] - (sayOn ? 48 : 6)}px`; el.think.textContent = b.bubble.think; }
+  }
   if (frameNo++ % 4) return;
-  const chip = $('mind');
-  chip.style.opacity = mind.lane ? 1 : 0;
-  if (mind.lane) { chip.textContent = mind.lane === 'fast' ? 'thinking...' : 'quiet thought...'; chip.className = mind.lane; }
-  if (mind.thinker && frameNo % 60 === 1) $('usage').textContent = mind.usage();
-  speakNew(brain);
-  const t = brain.t;
-  $('doing').textContent = brain.doing;
+  const bot = room.bots[ui.selected], brain = bot.brain;
+  $('doing').textContent = many ? `${bot.name}: ${brain.doing}` : brain.doing;
   for (const [k, , warn] of FEELINGS) {
     const v = brain.feel[k], row = $(`f-${k}`);
     row.querySelector('i').style.width = `${Math.round(v * 100)}%`;
     row.querySelector('b').textContent = `${Math.round(v * 100)}%`;
     row.classList.toggle('warn', warn(v));
   }
-  const say = $('say'), think = $('think');
-  say.style.opacity = brain.bubble.sayUntil > t ? 1 : 0;
-  if (brain.bubble.sayUntil > t) say.textContent = brain.bubble.say;
-  think.style.opacity = brain.bubble.thinkUntil > t ? 1 : 0;
-  if (brain.bubble.thinkUntil > t) think.textContent = brain.bubble.think;
-  think.style.top = brain.bubble.sayUntil > t ? '62px' : '12px';
-  $('help').style.display = brain.state === 'fallen' ? 'block' : 'none';
-  $('lift').textContent = body.held ? 'Put it down' : 'Pick it up';
-  if (brain.log[0] !== shownLog) {
-    shownLog = brain.log[0];
-    const ul = $('log');
-    ul.replaceChildren(...brain.log.slice(0, 14).map((l) => {
+  const thinking = room.bots.find((b) => mind.lanes[b.name]);
+  const chip = $('mind');
+  chip.style.opacity = thinking ? 1 : 0;
+  if (thinking) {
+    const lane = mind.lanes[thinking.name];
+    chip.textContent = `${many ? `${thinking.name} is ` : ''}${lane === 'fast' ? 'thinking...' : 'having a quiet thought...'}`;
+    chip.className = lane;
+  }
+  if (mind.on && frameNo % 60 === 1) $('usage').textContent = mind.usage();
+  const fallen = room.bots.find((b) => b.brain.state === 'fallen');
+  $('help').style.display = fallen ? 'block' : 'none';
+  if (fallen) { $('help').textContent = many ? `Stand ${fallen.name} back up` : 'Stand it back up'; $('help').dataset.bot = fallen.name; }
+  $('lift').textContent = bot.body.held ? 'Put it down' : 'Pick it up';
+  // everything everyone said and thought, newest first
+  const entries = room.bots.flatMap((b) => b.brain.log.slice(0, 14).map((l) => ({ ...l, who: b.name })));
+  entries.sort((a, b) => b.t - a.t);
+  const top = entries.slice(0, 16);
+  const key = top.map((l) => l.t + l.text).join('|');
+  if (key !== shownLog) {
+    shownLog = key;
+    $('log').replaceChildren(...top.map((l) => {
       const li = document.createElement('li');
       li.className = l.kind;
-      li.textContent = l.kind === 'say' ? `Said: "${l.text}"` : l.kind === 'heard' ? `You: "${l.text}"` : `Thought: ${l.text}`;
+      const who = many ? `${l.who} ` : '';
+      li.textContent = l.kind === 'say' ? `${who}said: "${l.text}"` : l.kind === 'heard' ? `${many ? `${l.who} heard ` : 'You: '}"${l.text}"` : `${who}thought: ${l.text}`;
       return li;
     }));
   }
+  speakNew(room);
 }
 
-// Its voice: the browser's own speech, a little high and quick.
-function speakNew(brain) {
-  if (!$('voice').checked || !('speechSynthesis' in window)) { spokenLog = brain.log[0]; return; }
-  const fresh = [];
-  for (const l of brain.log) { if (l === spokenLog || fresh.length >= 2) break; if (l.kind === 'say') fresh.push(l); }
-  spokenLog = brain.log[0];
-  for (const l of fresh.reverse()) {
-    const u = new SpeechSynthesisUtterance(l.text.replace(/[:;]-?[)D(]/g, ''));
-    u.pitch = 1.6; u.rate = 1.05;
-    speechSynthesis.speak(u);
-  }
+// Their voices: the browser's own speech, a different pitch for each robot.
+function speakNew(room) {
+  room.bots.forEach((bot, i) => {
+    const log = bot.brain.log;
+    if (!$('voice').checked || !('speechSynthesis' in window)) { spoken.set(bot, log[0]); return; }
+    const fresh = [];
+    for (const l of log) { if (l === spoken.get(bot) || fresh.length >= 2) break; if (l.kind === 'say') fresh.push(l); }
+    spoken.set(bot, log[0]);
+    for (const l of fresh.reverse()) {
+      const u = new SpeechSynthesisUtterance(l.text.replace(/[:;]-?[)D(]/g, ''));
+      u.pitch = VOICES[i % VOICES.length]; u.rate = 1.05;
+      speechSynthesis.speak(u);
+    }
+  });
 }
 
 const PHRASES = {
@@ -386,8 +489,16 @@ function setPhrases(ai) {
 }
 
 // ---- buttons --------------------------------------------------------------------------------------
-function wireControls(body, brain, mind) {
-  if (!mind.thinker) setPhrases(false);
+const ADDABLE = [['ball', 'Ball'], ['block', 'Block'], ['cup', 'Cup'], ['cookie', 'Cookie'], ['book', 'Book'], ['car', 'Toy car']];
+
+function wireControls(world, room, mind) {
+  const many = room.bots.length > 1;
+  const opts = (sel, list) => { sel.innerHTML = list.map(([v, t]) => `<option value="${v}">${t}</option>`).join(''); };
+  opts($('who'), room.bots.map((b, i) => [i, b.name]));
+  opts($('to'), [['', 'Everyone'], ...room.bots.map((b) => [b.name, b.name])]);
+  $('whoRow').hidden = $('toRow').hidden = !many;
+  $('who').addEventListener('change', () => { ui.selected = Number($('who').value); });
+  if (!mind.on) setPhrases(false);
   $('phrases').addEventListener('click', (e) => { if (e.target.matches('button')) mind.hear(e.target.textContent); });
   $('talk').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -413,12 +524,32 @@ function wireControls(body, brain, mind) {
       try { r.start(); } catch { r.onend(); }
     });
   }
-  $('lift').addEventListener('click', () => (body.held ? body.putDown() : body.pickUp()));
-  $('roll').addEventListener('click', () => body.rollBall());
-  $('batt').addEventListener('click', () => { body.battery = 1; });
-  $('stand').addEventListener('click', () => body.standUp());
-  $('help').addEventListener('click', () => body.standUp());
-  $('reset').addEventListener('click', () => { body.reset(); brain.reset(); mind.reset(); });
+  const watched = () => room.bots[ui.selected].body;
+  $('lift').addEventListener('click', () => (watched().held ? watched().putDown() : watched().pickUp()));
+  $('roll').addEventListener('click', () => watched().rollBall());
+  $('batt').addEventListener('click', () => { watched().battery = 1; });
+  $('stand').addEventListener('click', () => watched().standUp());
+  $('help').addEventListener('click', () => room.bot($('help').dataset.bot ?? room.bots[0].name)?.body.standUp());
+  $('reset').addEventListener('click', () => mind.reset());
+  $('clawOpt').addEventListener('change', () => { store.set('robot-claw', $('clawOpt').checked); location.reload(); });
+  $('robots').addEventListener('change', () => { store.set('robot-count', Number($('robots').value)); location.reload(); });
+
+  // add things to the room, in front of the robot you're watching
+  $('addThings').innerHTML = ADDABLE.map(([kind, label]) => `<button type="button" class="chip" data-kind="${kind}">${label}</button>`).join('');
+  $('addThings').addEventListener('click', (e) => {
+    const kind = e.target.dataset?.kind;
+    if (!kind) return;
+    const free = world.props.find((p) => p.extra && p.kind === kind && !world.inRoom(p));
+    if (!free) { $('roomNote').textContent = `All the ${kind === 'car' ? 'toy car' : kind}s are out already. Tidy up to put things away.`; return; }
+    const b = watched(), p = b.pos(b.ids.torso), R = b.rot(b.ids.torso);
+    const a = Math.atan2(R[3], R[0]) + (Math.random() - 0.5) * 1.2, r = 0.25 + Math.random() * 0.12;
+    world.addThing(free.name, p[0] + r * Math.cos(a), p[1] + r * Math.sin(a));
+    $('roomNote').textContent = `Added a ${free.name}.`;
+  });
+  $('tidy').addEventListener('click', () => {
+    for (const p of world.props) if (p.extra) world.removeThing(p.name);
+    $('roomNote').textContent = 'Put the extra things away.';
+  });
 }
 
 start().catch((err) => {

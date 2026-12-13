@@ -15,6 +15,7 @@
   --red:#e0432f;--chip:light-dark(#eef2fb,#232a38)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Nunito,system-ui,sans-serif;overflow-x:clip}
 h1,h2,button,.chip{font-family:Fredoka,Nunito,sans-serif}
 header{display:flex;align-items:center;gap:12px;padding:10px 16px;flex-wrap:wrap}
@@ -25,9 +26,11 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:12px;padding:0 1
 #stage{position:relative;border-radius:18px;overflow:hidden;background:#cfe0f2;height:min(72vh,680px);min-height:340px;touch-action:none}
 @media(max-width:860px){#stage{height:56vh}}
 #stage canvas{display:block;width:100%;height:100%}
-.bubble{position:absolute;left:12px;max-width:min(70%,420px);padding:8px 14px;border-radius:16px;font-weight:700;pointer-events:none;transition:opacity .3s}
-#say{top:12px;background:#fff;color:#1b1d22;box-shadow:0 2px 10px #0002}
-#think{top:62px;background:#ffffffb0;color:#2a2d33;font-style:italic;font-weight:600;border:2px dashed #9aa3b5}
+.bub{position:absolute;left:0;top:0;max-width:min(60%,300px);width:max-content;padding:6px 12px;border-radius:14px;font-weight:700;font-size:15px;pointer-events:none;transition:opacity .3s;transform:translate(-50%,-100%)}
+.bub.say{background:#fff;color:#1b1d22;box-shadow:0 2px 10px #0003}
+.bub.say::after{content:"";position:absolute;left:50%;bottom:-7px;margin-left:-7px;border:7px solid transparent;border-bottom:0;border-top-color:#fff}
+.bub.think{background:#ffffffc0;color:#2a2d33;font-style:italic;font-weight:600;font-size:13px;border:2px dashed #9aa3b5}
+.bub b{font-style:normal;margin-right:6px}
 #eyeLabel{position:absolute;right:14px;bottom:calc(min(30%,170px) + 18px);background:#000a;color:#fff;font-size:13px;padding:2px 8px;border-radius:8px;pointer-events:none}
 #hint{position:absolute;left:12px;bottom:10px;background:#000a;color:#fff;font-size:13px;padding:4px 10px;border-radius:10px;pointer-events:none;max-width:60%}
 #help{position:absolute;inset:auto 0 70px 0;margin:auto;width:max-content;display:none;font-size:18px;padding:12px 22px;background:var(--red);color:#fff}
@@ -74,21 +77,21 @@ select{font:15px Nunito,sans-serif;min-height:40px;border-radius:10px;border:1px
 <main>
   <div id="stage">
     <div id="loading">Loading the physics engine...<br><span id="progress"></span></div>
-    <div class="bubble" id="say" style="opacity:0"></div>
-    <div class="bubble" id="think" style="opacity:0"></div>
     <span id="eyeLabel">What it sees</span>
     <span id="mind"></span>
-    <span id="hint">Tap the robot to poke it. Tap the ball, cup or block to flick it. Drag to look around.</span>
+    <span id="hint">Tap a robot to poke it, tap a thing to flick it. Press and drag a thing or a robot to move it. Drag the floor to look around.</span>
     <button id="help" type="button">Stand it back up</button>
   </div>
   <aside>
     <section class="card">
       <h2>How it feels</h2>
+      <label class="opt" id="whoRow">Watching <select id="who"></select></label>
       <div id="feelings"></div>
       <p class="note">When it's bored it explores. When it's lonely it looks for you. When the battery runs low it gets sleepy.</p>
     </section>
     <section class="card">
       <h2>Talk to it</h2>
+      <label class="opt" id="toRow">Talk to <select id="to"></select></label>
       <form id="talk"><input id="words" autocomplete="off" placeholder="Try: find my keys" aria-label="Say something to the robot"><button type="button" id="mic" hidden>Talk</button><button class="main" type="submit">Say</button></form>
       <div class="row" id="phrases"></div>
       <label class="opt"><input type="checkbox" id="voice"> Say its words out loud</label>
@@ -109,6 +112,12 @@ select{font:15px Nunito,sans-serif;min-height:40px;border-radius:10px;border:1px
       </div>
     </section>
     <section class="card">
+      <h2>Add things to the room</h2>
+      <div class="row" id="addThings"></div>
+      <div class="row" style="margin-top:8px"><button type="button" id="tidy">Tidy up</button></div>
+      <p class="note" id="roomNote">Press and drag anything to move it around.</p>
+    </section>
+    <section class="card">
       <h2>Do something to it</h2>
       <div class="row">
         <button type="button" id="lift">Pick it up</button>
@@ -117,7 +126,8 @@ select{font:15px Nunito,sans-serif;min-height:40px;border-radius:10px;border:1px
         <button type="button" id="stand">Stand it up</button>
         <button type="button" id="reset">Start over</button>
       </div>
-      <label class="opt"><input type="checkbox" id="clawOpt"> Claw add-on: one extra servo for grabbing things (restarts the robot)</label>
+      <label class="opt"><input type="checkbox" id="clawOpt"> Claw add-on: one extra servo for grabbing things (restarts the room)</label>
+      <label class="opt">Robots in the room <select id="robots"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select> (restarts the room)</label>
     </section>
     <section class="card">
       <h2>What it said and thought</h2>

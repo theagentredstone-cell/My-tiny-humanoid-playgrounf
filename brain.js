@@ -98,6 +98,7 @@ export class Brain {
     this.mindBusy = false;              // true while the thinking brain is deciding or has a plan
     this.onWant = null;                 // (want) => true if the thinking brain will handle it
     this.guard = false;                 // guard mode: stay put and watch the room
+    // (this.vocab: names of things its vision can recognise, set by whoever builds the room)
     this.clawTarget = 0;                // claw add-on: 0 = jaws parallel, 1 = wide open, -0.4 = squeeze
     this.holding = null;                // what the claw is holding
   }
@@ -200,12 +201,12 @@ export class Brain {
     }
     if (this.state === 'lifted') {
       if (this.ground > 0.3) {
-        this.toState('ok'); this.say(pick(['Phew. Floor!', 'Ground again!', 'Back on my feet.']));
+        this.toState('ok'); if (this.ready('landSay', 10)) this.say(pick(['Phew. Floor!', 'Ground again!', 'Back on my feet.']));
         this.note('felt', 'I was put back down on the floor');
         this.cool.poke = this.t + 2;   // the bumps of landing are not pokes
         this.setTask(this.settle()); return;
       }
-      if (since > 4 && this.ready('liftTalk', 6)) this.say(pick(['Wheee!', 'Where are we going?', 'Put me down?']));
+      if (since > 6 && this.ready('liftTalk', 15)) this.say(pick(['Wheee!', 'Where are we going?', 'Put me down?']));
       return;
     }
     if (this.state === 'falling') {
@@ -220,7 +221,7 @@ export class Brain {
         this.cool.poke = this.t + 2;
         this.setTask(this.wave('right', 2)); return;
       }
-      if (this.ready('help', 7)) {
+      if (this.ready('help', 12)) {
         this.say(pick(['Uh oh. I fell over.', 'Can you help me up?', "I can't get up by myself."]));
         f.lonely = clamp(f.lonely + 0.05);
       }
@@ -233,7 +234,7 @@ export class Brain {
     const f = this.feel;
     if (state === 'lifted') {
       f.startled = clamp(f.startled + 0.6); f.lonely = clamp(f.lonely - 0.4); f.bored = clamp(f.bored - 0.3);
-      this.say(pick(['Whoa!', 'Hey, up we go!', 'Whoa, my feet!']));
+      if (this.ready('liftSay', 10)) this.say(pick(['Whoa!', 'Up we go!']));
       this.think("My feet can't feel the floor.");
       this.note('felt', 'Someone picked me up; my feet are off the floor');
     }
@@ -253,8 +254,9 @@ export class Brain {
     // The push came from the side opposite to where the body got shoved.
     const ax = s.accel[0], ay = s.accel[1];
     if (!this.headBusy && Math.hypot(ax, ay) > 0.5) this.attention = { bearing: Math.atan2(-ay, -ax), elevation: 0.1, until: this.t + 1.5 };
-    this.say(already > 0.6 ? pick(['Okay, okay!', 'Stop poking me!', 'Hey, that tickles!'])
-      : pick(['Hey!', 'Hee hee!', 'Boop!', 'Whoa there!']));
+    // a little sound now and then, not a line for every poke
+    if (this.ready('pokeSay', 6)) this.say(already > 0.6 ? pick(['Okay, okay!', 'Hey, that tickles!']) : pick(['Hey!', 'Boop!']));
+    else this.think('Hey...');
     this.note('felt', 'Someone poked me');
   }
 
@@ -264,14 +266,18 @@ export class Brain {
     let mover = null;
     for (const o of s.seen) {
       const m = this.memory[o.name] ?? (this.memory[o.name] = { seen: -1e9, visited: -1e9 });
-      if (o.name !== 'you' && this.t - m.seen > 20) {
+      if (o.kind === 'robot' && this.t - m.seen > 30) {
+        if (!this.quiet && this.state === 'ok' && this.ready(`greet_${o.name}`, 90)) this.say(`Hi, ${o.name}!`);
+        this.note('saw', `I see ${o.name}, another robot`, { name: o.name, arrival: true, robot: true });
+      } else if (o.kind !== 'robot' && o.name !== 'you' && this.t - m.seen > 20) {
         f.bored = clamp(f.bored - 0.25);
         const first = m.seen < -1e8;
-        if (!this.quiet) this.think(first ? `Ooh, what's that ${o.name}?` : `There's the ${o.name}.`);
+        const many = o.name.endsWith('s');
+        if (!this.quiet) this.think(first ? (many ? `Ooh, what are those ${o.name}?` : `Ooh, what's that ${o.name}?`) : (many ? `There are the ${o.name}.` : `There's the ${o.name}.`));
         this.note('saw', first ? `I noticed the ${o.name} for the first time` : `I spotted the ${o.name} again`, { name: o.name, first });
       }
       if (o.name === 'you' && this.t - m.seen > 20) this.note('saw', m.seen < -1e8 ? 'I see a person' : 'A person came into view', { name: 'you', arrival: true });
-      Object.assign(m, { seen: this.t, bearing: o.bearing, dist: o.dist });
+      Object.assign(m, { seen: this.t, bearing: o.bearing, dist: o.dist, kind: o.kind ?? 'thing' });
       if (o.moving && (!mover || o.speed > mover.speed)) mover = o;
     }
     if (this.headBusy) return;
@@ -323,7 +329,9 @@ export class Brain {
     if (this.state === 'fallen') { this.say('I would, but I fell over. Help me up first?'); return; }
     if (this.state === 'lifted') { this.say("I can't do that while you're holding me!"); return; }
     if (this.doing === 'Sleeping' && !has('wake', 'up')) { this.think('Zzz... (still sleeping)'); return; }
-    const thing = words.map((w) => NAMES[w]).find(Boolean);
+    const lower = text.toLowerCase();
+    const named = [...Object.keys(this.memory), ...(this.vocab ?? [])].filter((n) => n !== 'you' && n.includes(' ')).sort((a, b) => b.length - a.length).find((n) => lower.includes(n));
+    const thing = named ?? words.map((w) => NAMES[w]).find(Boolean);
     const chat = this.smallTalk(text.toLowerCase(), thing);
     if (chat) {
       this.say(chat.say); this.confused = 0;
@@ -365,6 +373,20 @@ export class Brain {
     if (f.energy < 0.05) { this.say('Too tired... need new batteries.'); return; }
     this.headBusy = false; this.attention = null;
     this.setTask(this.fresh(job));
+  }
+
+  // Another robot said something nearby. The thinking brain answers if there is one; otherwise a little
+  // small talk, never more than once every 10 s to the same robot (so two robots can't chat forever).
+  hearRobot(from, text) {
+    this.log.unshift({ t: this.t, kind: 'heard', text: `${from}: ${text}` }); this.log.length = Math.min(this.log.length, 30);
+    const o = this.s?.seen.find((x) => x.name === from);
+    if (o && !this.headBusy && this.state === 'ok') this.attention = { name: from, bearing: o.bearing, elevation: o.elevation, until: this.t + 2 };
+    this.feel.lonely = clamp(this.feel.lonely - 0.2);
+    if (this.quiet || this.state !== 'ok' || !this.ready(`chat_${from}`, 10)) return;
+    const tl = text.toLowerCase();
+    if (/\b(hi|hello|hey)\b/.test(tl)) { if (this.ready(`greet_${from}`, 90)) this.say(`Hi, ${from}!`); }
+    else if (/how('?s| is| are)/.test(tl)) this.say(this.smallTalk('how are you', null).say);
+    else if (/\?\s*$/.test(tl)) this.say(pick(["Hmm, I don't know!", 'Good question!']));
   }
 
   // A little small talk for the simple word list (the thinking brain does real conversation).
@@ -579,13 +601,16 @@ export class Brain {
   *search(name) {
     if (!this.quiet) this.think(`Where did the ${name} go?`);
     this.headBusy = true;
-    for (const pan of [0.9, -0.9]) {
-      yield* this.glide(0.7, { neck_pan: pan, neck_tilt: -0.2 });
+    for (const [pan, tilt] of [[0.9, -0.2], [-0.9, -0.2], [0, -0.55]]) {
+      yield* this.glide(0.7, { neck_pan: pan, neck_tilt: tilt });
       if (this.s.seen.some((x) => x.name === name)) return true;
     }
+    // last seen close by? it may be right at its feet
     const m = this.memory[name];
+    if ((!m || (m.dist < 0.3 && this.t - m.seen < 120)) && (yield* this.checkFeet(name))) return true;
+    this.headBusy = true;
     const dir = m && m.bearing < 0 ? -1 : 1;
-    this.pose.neck_pan = 0;
+    this.pose.neck_pan = 0; this.pose.neck_tilt = -0.35;   // spin looking a little down, so it sees the floor too
     Object.assign(this.loco, { active: true, spin: dir, turn: 0 });
     const start = this.t;
     while (this.t - start < 12) {
@@ -597,17 +622,38 @@ export class Brain {
     return false;
   }
 
-  *lookAround() {
-    this.doing = 'Looking around'; this.headBusy = true;
-    for (const [pan, tilt] of [[1.2, -0.1], [-1.2, -0.1], [0, -0.3]]) yield* this.glide(1.0, { neck_pan: pan, neck_tilt: tilt });
+  // Look left and right, then down at the floor in front and to the sides.
+  // With a name, it stops as soon as it sees that thing.
+  *lookAround(name = null) {
+    this.doing = name ? `Looking for the ${name}` : 'Looking around'; this.headBusy = true;
+    const found = () => name && this.s.seen.some((x) => x.name === name);
+    for (const [pan, tilt] of [[1.2, -0.15], [-1.2, -0.15], [-0.7, -0.55], [0.7, -0.55], [0, -0.55]]) {
+      yield* this.glide(0.8, { neck_pan: pan, neck_tilt: tilt });
+      if (found()) break;
+    }
     this.headBusy = false;
+    return !name || found();
+  }
+
+  // Things right at its feet are below what the camera can see, even looking straight down:
+  // take a couple of steps back and look down.
+  *checkFeet(name) {
+    this.doing = `Checking by my feet for the ${name}`;
+    yield* this.walkFor(2.5, -1);
+    this.headBusy = true;
+    for (const pan of [0, -0.6, 0.6]) {
+      yield* this.glide(0.6, { neck_pan: pan, neck_tilt: -0.55 });
+      if (this.s.seen.some((x) => x.name === name)) { this.headBusy = false; return true; }
+    }
+    this.headBusy = false;
+    return false;
   }
 
   *visit(name) {
     const you = name === 'you';
     this.doing = you ? 'Coming to you' : `Going to the ${name}`;
     if (!this.s.seen.some((x) => x.name === name)) {
-      yield* this.lookAround();
+      yield* this.lookAround(name);
       this.headBusy = true;
       if (!this.s.seen.some((x) => x.name === name) && !(yield* this.search(name))) return false;
     }
@@ -623,7 +669,7 @@ export class Brain {
     this.doing = `Looking at the ${name === 'you' ? 'you' : name}`;
     yield* this.stopLegs();
     let o = this.s.seen.find((x) => x.name === name);
-    if (!o) { yield* this.lookAround(); o = this.s.seen.find((x) => x.name === name); }
+    if (!o) { yield* this.lookAround(name); o = this.s.seen.find((x) => x.name === name); }
     if (!o) return false;
     this.headBusy = true;
     const start = this.t;
@@ -641,7 +687,7 @@ export class Brain {
     this.doing = `Looking for the ${name}`;
     this.line(`Let me look for the ${name}!`);
     yield* this.stopLegs();
-    if (!this.s.seen.some((x) => x.name === name)) yield* this.lookAround();
+    if (!this.s.seen.some((x) => x.name === name)) yield* this.lookAround(name);
     if (!this.s.seen.some((x) => x.name === name)) {
       this.headBusy = true;
       const found = yield* this.search(name);
@@ -662,7 +708,7 @@ export class Brain {
     for (let attempt = 0; attempt < 2; attempt++) {
       this.clawTarget = 0;
       if (!seen()) {
-        yield* this.lookAround();
+        yield* this.lookAround(name);
         this.headBusy = true;
         if (!seen() && !(yield* this.search(name))) { this.headBusy = false; return false; }
       }
@@ -754,12 +800,12 @@ export class Brain {
 
   *explore() {
     this.doing = 'Exploring';
-    const known = Object.entries(this.memory).filter(([n]) => n !== 'you');
+    const known = Object.entries(this.memory).filter(([n, m]) => n !== 'you' && (m.kind ?? 'thing') === 'thing');
     if (!known.length || Math.random() < 0.25) {
       this.think("I'm bored. What's around here?");
       yield* this.lookAround();
     }
-    const options = Object.entries(this.memory).filter(([n]) => n !== 'you');
+    const options = Object.entries(this.memory).filter(([n, m]) => n !== 'you' && (m.kind ?? 'thing') === 'thing');
     if (!options.length) { this.feel.bored = clamp(this.feel.bored - 0.2); return; }
     options.sort((a, b) => a[1].visited - b[1].visited);
     const [name] = options[0];
@@ -789,7 +835,7 @@ export class Brain {
     this.doing = `Pointing at the ${name}`;
     yield* this.stopLegs();
     let o = this.s.seen.find((x) => x.name === name);
-    if (!o) { yield* this.lookAround(); o = this.s.seen.find((x) => x.name === name); }
+    if (!o) { yield* this.lookAround(name); o = this.s.seen.find((x) => x.name === name); }
     if (!o) { this.line(`I don't see a ${name}.`); return false; }
     const left = o.bearing > 0, side = left ? 'l' : 'r';
     this.headBusy = true; this.pose.neck_pan = clamp(o.bearing, -1.3, 1.3);
