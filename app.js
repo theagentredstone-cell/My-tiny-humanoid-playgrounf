@@ -290,7 +290,7 @@ const ON_TEXT = 'On: Gemini 3.5 Flash Lite answers you, Gemma 4 thinks in betwee
 const PAGES_URL = 'https://theagentredstone-cell.github.io/My-tiny-humanoid-playgrounf/';
 
 function makeMind(room, view) {
-  const mind = { lanes: {}, on: false };
+  const mind = { lanes: {}, on: false, paused: false };
   const budget = new Budget({ perDay: PER_DAY, saved: store.get('robot-budget') });
   let asks = null, statusTimer = null;
 
@@ -298,12 +298,13 @@ function makeMind(room, view) {
     const el = $('aiStatus');
     el.textContent = text; el.className = cls;
     clearTimeout(statusTimer);
-    if (revert) statusTimer = setTimeout(() => { if (mind.on) setStatus(ON_TEXT, 'on'); }, 8000);
+    if (revert) statusTimer = setTimeout(() => { if (mind.on && !mind.paused) setStatus(ON_TEXT, 'on'); }, 8000);
   };
   const settings = () => ({ continuous: $('continuous').checked, demoGap: $('pace').value === 'lively' ? 15 : null });
 
   // each robot gets its own thinking brain (same key, same daily allowance, its own memory)
   function attach() {
+    mind.paused = false;
     for (const bot of room.bots) {
       const key = `robot-memory-${bot.name}`;
       bot.thinker = new Thinker({
@@ -350,8 +351,8 @@ function makeMind(room, view) {
   }
 
   function turnOff() {
-    store.del('robot-key'); asks = null; mind.on = false; mind.lanes = {};
-    for (const bot of room.bots) { bot.thinker = null; Object.assign(bot.brain, { quiet: false, onWant: null, mindBusy: false }); }
+    store.del('robot-key'); asks = null; mind.on = false; mind.lanes = {}; mind.paused = false;
+    for (const bot of room.bots) { bot.thinker = null; bot.resting = null; Object.assign(bot.brain, { quiet: false, onWant: null, mindBusy: false }); }
     $('aiOff').hidden = false; $('aiOn').hidden = true;
     $('talkNote').textContent = 'Without the thinking brain it only knows simple words.';
     setPhrases(false);
@@ -362,7 +363,37 @@ function makeMind(room, view) {
   $('forget').addEventListener('click', turnOff);
   for (const id of ['continuous', 'pace']) $(id).addEventListener('change', () => { for (const b of room.bots) if (b.thinker) Object.assign(b.thinker.settings, settings()); });
 
-  mind.hear = (text) => room.say(text, $('to').value || null);
+  // Save the free allowance: the thinking brains rest when the page is hidden or nobody has tapped
+  // or talked for 10 minutes. The robots keep going on their body brains (free) and wake up when you're back.
+  const IDLE_MS = 10 * 60 * 1000;
+  let lastActive = Date.now();
+  function pause(why) {
+    if (!mind.on || mind.paused) return;
+    mind.paused = true; mind.lanes = {};
+    for (const bot of room.bots) {
+      if (bot.thinker) { bot.thinker.pending = null; bot.thinker.controller?.abort(); }   // nothing waiting in line either
+      bot.resting = bot.thinker; bot.thinker = null;
+      Object.assign(bot.brain, { quiet: false, onWant: null, mindBusy: false });
+    }
+    setStatus(why);
+  }
+  function wake() {
+    lastActive = Date.now();
+    if (!mind.paused) return;
+    mind.paused = false;
+    for (const bot of room.bots) {
+      bot.thinker = bot.resting; bot.resting = null;
+      if (bot.thinker) Object.assign(bot.brain, { quiet: true, onWant: (w) => bot.thinker.want(w) });
+    }
+    setStatus(ON_TEXT, 'on');
+  }
+  for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, wake, { capture: true });
+  setInterval(() => {
+    if (document.hidden) pause('Resting while the page is hidden. Tap or talk to wake it.');
+    else if (Date.now() - lastActive > IDLE_MS) pause('Resting to save your free allowance (nobody around for 10 minutes). Tap or talk to wake it.');
+  }, 2000);
+
+  mind.hear = (text) => { wake(); room.say(text, $('to').value || null); };
   mind.reset = () => { room.reset(); if (asks) attach(); };      // fresh brains need their thinking brains plugged back in
   mind.usage = () => {
     const t = room.bots[ui.selected].thinker;
