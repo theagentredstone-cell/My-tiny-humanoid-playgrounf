@@ -583,6 +583,22 @@ export class Brain {
     let lost = 0, first = true;
     const start = this.t;
     while (this.t - start < 45) {
+      // personal space: another robot right in the way? stop, ask, and step around if it stays
+      const blocking = () => this.s.seen.find((x) => x.kind === 'robot' && x.name !== name && x.dist < 0.25 && Math.abs(x.bearing) < 0.55);
+      const inWay = L.spin === 0 && blocking();
+      if (inWay) {
+        yield* this.stopLegs();
+        if (this.ready('excuse', 8)) this.say(`Excuse me, ${inWay.name}!`);
+        let waited = 0;
+        while (waited < 2.5 && blocking()) { waited += DT; yield; }
+        const still = blocking();
+        if (still) {
+          yield* this.turnBy(-Math.sign(still.bearing || 1) * 0.9);
+          yield* this.walkFor(3, 1);
+        }
+        Object.assign(L, { active: true, spin: 0, direction: 1, turn: 0 }); first = true;
+        continue;
+      }
       const o = this.s.seen.find((x) => x.name === name);
       if (o) {
         lost = 0;
